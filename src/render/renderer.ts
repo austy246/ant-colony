@@ -8,15 +8,16 @@ import { ANT_FRAMES, antDirection } from './antArt';
 import { BEETLE_FRAMES, BEETLE_STRIDE_ART_PX, CATERPILLAR_FRAMES, CATERPILLAR_STRIDE_ART_PX } from './preyAnim';
 import { drawPreyItem, drawPuff, isFleeing, isHopping, isLiving, PreySprites } from './preySprites';
 import { BushSprite, drawBush } from './bushArt';
-import { drawBees, drawHive } from './hiveArt';
+import { drawBees, drawHive, HiveSprite } from './hiveArt';
 import { beesSleep } from '../sim/hive';
-import { drawRedNest } from './redNestArt';
-import { drawSpider, drawWeb } from './spiderArt';
+import { drawRedNest, RedNestSprites } from './redNestArt';
+import { drawSpider, drawWeb, SpiderSprite } from './spiderArt';
 import { advanceStride, frameFor, type StrideState } from './stride';
 import { drawSquirt } from './squirt';
 import { ACID_RED_RGBA, ACID_RGBA, RED_RGBA, SELECTED_RGBA } from './antArt';
 import { AntSprites, drawAnt, drawQueen, SUPER_MAJOR_SCALE } from './sprites';
-import { extendTerrainCanvas, isGrowthOf, renderTerrain, terrainStep, type CanvasFactory, type CanvasLike } from './terrainRender';
+import { FINE } from './fine';
+import { TerrainTiles, type CanvasFactory, type CanvasLike } from './terrainRender';
 import {
   buildHomeGlowCanvas,
   buildSurfaceOverlayCanvas,
@@ -38,6 +39,23 @@ const defaultMake: CanvasFactory = (w, h) => {
 
 const byY = (p: Ant, q: Ant): number => p.y - q.y;
 
+/** Ground tiles kept alive beyond the ones on screen (each at most 512 x 512 fine px, about 1 MB). */
+const TILE_CAP = 48;
+/** The first draw of a terrain paints up to this many visible tiles at once, whatever the time budget. */
+const FIRST_SYNC = 24;
+/** Flat soil shown for a moment where a ground tile is not painted yet. */
+const SOIL = '#4a3524';
+const PX = 1 / FINE;
+
+const now = (): number => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+
+/** Small deterministic hash -> 0..1 for the scatter of crumbs on the tunnel mounds. */
+function crumb(i: number, k: number): number {
+  let h = (Math.imul(i + 1, 0x9e3779b1) ^ Math.imul(k + 7, 0x85ebca6b)) >>> 0;
+  h = Math.imul(h ^ (h >>> 15), 0x2c1b3c6d) >>> 0;
+  return ((h ^ (h >>> 13)) >>> 0) / 4294967296;
+}
+
 export interface QueenState {
   visible: boolean;
   x: number;
@@ -50,12 +68,17 @@ export type View = 'normal' | 'pheromone' | 'terrain';
 export class Renderer {
   private ctx: CanvasRenderingContext2D;
   private view: View = 'normal';
-  private terrainCanvas: CanvasLike | null = null;
-  private terrainRef: Terrain | null = null;
+  /** The ground, painted lazily tile by tile (only what has been on screen, the least recently seen tiles are dropped). */
+  private tiles: TerrainTiles | null = null;
+  /**
+   * Time (ms) one draw may spend painting ground tiles that come into view; at least one is painted per draw and the
+   * rest show flat soil until their turn. The first draw of a terrain paints what is on screen at once (up to FIRST_SYNC tiles).
+   */
+  terrainBudgetMs = 10;
   private dpr = 1;
   private cssW = 1;
   private cssH = 1;
-  /** Ordered-dither vignette (one dither cell = one art pixel on screen), rebuilt when the size or the zoom changes. */
+  /** Ordered-dither vignette (one dither cell = one fine pixel on screen), rebuilt when the size or the zoom changes. */
   private vignette: CanvasLike | null = null;
   private vignetteKey = '';
   private sorted: Ant[] = [];
@@ -75,6 +98,9 @@ export class Renderer {
   private acidSprites: AntSprites | null = null;
   private acidRedSprites: AntSprites | null = null;
   private bushSprite: BushSprite | null = null;
+  private hiveSprite: HiveSprite | null = null;
+  private nestSprites: RedNestSprites | null = null;
+  private spiderSprite: SpiderSprite | null = null;
   /** Walking-animation state per ant id; entries of ants that are gone are pruned by generation. */
   private strides = new Map<number, StrideState>();
   private strideGen = 0;
@@ -132,16 +158,9 @@ export class Renderer {
     c.fillRect(0, 0, w, h);
     c.imageSmoothingEnabled = false;
 
-    const terrain = this.world.terrain;
-    if (this.terrainRef !== terrain || !this.terrainCanvas) {
-      // Map growth keeps the ground already painted and adds only the new strips (cheap, nothing on screen changes).
-      const prev = this.terrainRef;
-      this.terrainCanvas =
-        this.terrainCanvas && prev && isGrowthOf(prev, terrain)
-          ? extendTerrainCanvas(this.terrainCanvas, terrain, terrainStep(prev), this.make)
-          : renderTerrain(terrain, this.make);
-      this.terrainRef = terrain;
-    }
+    // The ground is on the fine grid (terrain.w*FINE x terrain.h*FINE); with smoothing off one fine pixel is a quarter
+    // of an art pixel, the same pixel size as the ants and sprites.
+    this.drawGround(c);
 
     // CSS px -> device px, then camera.
     c.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
@@ -149,16 +168,12 @@ export class Renderer {
     c.scale(zoom, zoom);
     c.imageSmoothingEnabled = false;
 
-    // The terrain canvas is on the fine grid (terrain.w*FINE x terrain.h*FINE); drawn into world space (art pixels) with
-    // smoothing off, one fine pixel is half an art pixel, the same pixel size as the ants and sprites.
-    c.drawImage(this.terrainCanvas as unknown as CanvasImageSource, 0, 0, this.world.terrain.w, this.world.terrain.h);
-
     if (this.view === 'pheromone') this.drawPheromoneView(c);
     else if (this.view === 'terrain') this.drawTerrainView(c);
     else {
       // the bush lies on the ground under the food (the aphids' drops of honeydew hang on it) and the ants
       const redNest = this.world.redNest;
-      if (redNest) drawRedNest(c, redNest, this.world.time);
+      if (redNest) drawRedNest(c, redNest, this.world.time, (this.nestSprites ??= new RedNestSprites(this.make)));
       const sat = this.world.satellite;
       if (sat) {
         // the super colony's tunnel: a line of dark mounds of earth between the two nests
@@ -167,20 +182,15 @@ export class Renderer {
           const steps = Math.floor(len / 6);
           for (let i = 1; i < steps; i++) {
             const f = i / steps;
-            const px = NEST.x + (sat.x - NEST.x) * f;
-            const py = NEST.y + (sat.y - NEST.y) * f;
-            c.fillStyle = 'rgba(70,52,36,.75)';
-            c.fillRect(px - 1.5, py - 1, 3, 2);
-            c.fillStyle = '#14100c';
-            c.fillRect(px - 0.5, py - 0.5, 1, 1);
+            drawTunnelMound(c, NEST.x + (sat.x - NEST.x) * f, NEST.y + (sat.y - NEST.y) * f, i);
           }
         }
-        drawRedNest(c, { x: sat.x, y: sat.y, owner: 'black', trickleT: 0 }, this.world.time);
+        drawRedNest(c, { x: sat.x, y: sat.y, owner: 'black', trickleT: 0 }, this.world.time, (this.nestSprites ??= new RedNestSprites(this.make)));
       }
       const bush = this.world.bush;
       if (bush) drawBush(c, bush, this.world.time, (this.bushSprite ??= new BushSprite(this.make)));
       const hive = this.world.hive;
-      if (hive) drawHive(c, hive);
+      if (hive) drawHive(c, hive, (this.hiveSprite ??= new HiveSprite(this.make)));
       this.drawFoodLayer(c);
       const q = this.queen;
       if (q?.visible) drawQueen(c, q.x, q.y, q.digProgress);
@@ -190,7 +200,7 @@ export class Renderer {
       const halfH = this.cssH / 2 / zoom + SPIDER_WEB_R;
       if (sp?.alive && Math.abs(sp.x - this.camera.x) <= halfW && Math.abs(sp.y - this.camera.y) <= halfH) {
         drawWeb(c, sp.x, sp.y, SPIDER_WEB_R, this.world.time);
-        drawSpider(c, bodyPos(sp).x, bodyPos(sp).y);
+        drawSpider(c, bodyPos(sp).x, bodyPos(sp).y, (this.spiderSprite ??= new SpiderSprite(this.make)));
       }
 
       const ants = this.sorted;
@@ -242,7 +252,7 @@ export class Renderer {
 
     // Vignette in screen space.
     c.setTransform(1, 0, 0, 1, 0, 0);
-    const block = Math.max(2, Math.round(zoom * this.dpr));
+    const block = Math.max(1, Math.round((zoom * this.dpr) / FINE));
     const key = `${w}x${h}@${block}`;
     if (!this.vignette || this.vignetteKey !== key) {
       this.vignette = buildDitherVignette(this.make, Math.ceil(w / block), Math.ceil(h / block));
@@ -252,6 +262,78 @@ export class Renderer {
     const vw = Math.ceil(w / block) * block;
     const vh = Math.ceil(h / block) * block;
     c.drawImage(this.vignette as unknown as CanvasImageSource, 0, 0, vw, vh);
+  }
+
+  /**
+   * Draws the visible ground tiles in device pixels (tile edges rounded to whole pixels, so neighbours never leave a
+   * seam at fractional zoom). Tiles that are not painted yet are painted nearest the screen centre first, within
+   * terrainBudgetMs; when nothing is missing, one tile of the ring just outside the view is painted ahead per draw so
+   * panning rarely has to wait.
+   */
+  private drawGround(c: CanvasRenderingContext2D): void {
+    const terrain = this.world.terrain;
+    const tiles = (this.tiles ??= new TerrainTiles(this.make));
+    tiles.setTerrain(terrain); // map growth keeps the tiles already painted (nothing on screen changes)
+    tiles.frame++;
+    const { zoom } = this.camera;
+    const k = (zoom * this.dpr) / FINE; // device px per fine px
+    const ox = (this.cssW / 2 - this.camera.x * zoom) * this.dpr; // device position of the map's corner
+    const oy = (this.cssH / 2 - this.camera.y * zoom) * this.dpr;
+    const size = tiles.size;
+    const cols = tiles.cols;
+    const rows = tiles.rows;
+    const tx0 = Math.max(0, Math.floor(-ox / k / size));
+    const tx1 = Math.min(cols - 1, Math.floor((this.canvas.width - ox) / k / size));
+    const ty0 = Math.max(0, Math.floor(-oy / k / size));
+    const ty1 = Math.min(rows - 1, Math.floor((this.canvas.height - oy) / k / size));
+    if (tx1 < tx0 || ty1 < ty0) return;
+
+    const missing: { tx: number; ty: number; d: number }[] = [];
+    const mx = (this.canvas.width / 2 - ox) / k / size - 0.5;
+    const my = (this.canvas.height / 2 - oy) / k / size - 0.5;
+    const first = tiles.count === 0;
+    for (let ty = ty0; ty <= ty1; ty++) {
+      for (let tx = tx0; tx <= tx1; tx++) if (!tiles.peek(tx, ty)) missing.push({ tx, ty, d: Math.hypot(tx - mx, ty - my) });
+    }
+    missing.sort((p, q) => p.d - q.d);
+    const t0 = now();
+    let painted = 0;
+    for (const m of missing) {
+      if ((!first || painted >= FIRST_SYNC) && painted > 0 && now() - t0 >= this.terrainBudgetMs) break;
+      tiles.get(m.tx, m.ty);
+      painted++;
+    }
+
+    c.setTransform(1, 0, 0, 1, 0, 0);
+    c.imageSmoothingEnabled = false;
+    const fw = terrain.w * FINE;
+    const fh = terrain.h * FINE;
+    for (let ty = ty0; ty <= ty1; ty++) {
+      const y0 = Math.round(oy + ty * size * k);
+      const y1 = Math.round(oy + Math.min(fh, (ty + 1) * size) * k);
+      for (let tx = tx0; tx <= tx1; tx++) {
+        const x0 = Math.round(ox + tx * size * k);
+        const x1 = Math.round(ox + Math.min(fw, (tx + 1) * size) * k);
+        const tile = tiles.peek(tx, ty);
+        if (tile) c.drawImage(tile as unknown as CanvasImageSource, x0, y0, x1 - x0, y1 - y0);
+        else {
+          c.fillStyle = SOIL;
+          c.fillRect(x0, y0, x1 - x0, y1 - y0);
+        }
+      }
+    }
+
+    const ring = 2 * (tx1 - tx0 + ty1 - ty0 + 4);
+    if (painted === 0 && tiles.count < TILE_CAP) {
+      ahead: for (let ty = Math.max(0, ty0 - 1); ty <= Math.min(rows - 1, ty1 + 1); ty++) {
+        for (let tx = Math.max(0, tx0 - 1); tx <= Math.min(cols - 1, tx1 + 1); tx++) {
+          if (tiles.peek(tx, ty)) continue;
+          tiles.get(tx, ty);
+          break ahead;
+        }
+      }
+    }
+    tiles.trim(Math.max(TILE_CAP, (tx1 - tx0 + 1) * (ty1 - ty0 + 1) + ring));
   }
 
   private drawRim(c: CanvasRenderingContext2D): void {
@@ -264,19 +346,24 @@ export class Renderer {
       c.fillStyle = col;
       c.fillRect(x, y, w, h);
     };
-    // 3 art px of shadow outside, a dark 1 px line, then a lit 1 px line just inside the ground.
-    for (const [o, col] of [[3, 'rgba(8,5,2,.25)'], [2, 'rgba(8,5,2,.45)'], [1, 'rgba(8,5,2,.8)']] as const) {
+    // 3 art px of shadow outside, stepping darker towards the ground in half art pixels, then a lit line (half an art
+    // pixel bright, half an art pixel fainter) just inside the ground.
+    for (const [o, col] of [[3, 'rgba(8,5,2,.14)'], [2.5, 'rgba(8,5,2,.16)'], [2, 'rgba(8,5,2,.2)'], [1.5, 'rgba(8,5,2,.25)'], [1, 'rgba(8,5,2,.4)'], [0.5, 'rgba(8,5,2,.55)']] as const) {
       band(-o, -o, t.w + 2 * o, o, col);
       band(-o, t.h, t.w + 2 * o, o, col);
       band(-o, 0, o, t.h, col);
       band(t.w, 0, o, t.h, col);
     }
-    c.fillStyle = 'rgba(160,125,80,.35)';
+    c.fillStyle = 'rgba(160,125,80,.26)';
     c.fillRect(0, 0, t.w, 1);
     c.fillRect(0, 0, 1, t.h);
-    c.fillStyle = 'rgba(8,5,2,.35)';
+    c.fillRect(0, 0, t.w, 0.5);
+    c.fillRect(0, 0, 0.5, t.h);
+    c.fillStyle = 'rgba(8,5,2,.24)';
     c.fillRect(0, t.h - 1, t.w, 1);
     c.fillRect(t.w - 1, 0, 1, t.h);
+    c.fillRect(0, t.h - 0.5, t.w, 0.5);
+    c.fillRect(t.w - 0.5, 0, 0.5, t.h);
   }
 
   /** Food, living prey and corpses; a hopping fly is drawn last so it is never hidden by other food. */
@@ -434,6 +521,47 @@ export class Renderer {
     c.fillStyle = 'rgba(127,209,255,.9)';
     for (const a of this.world.ants) if (a.state !== 'nest') c.fillRect(Math.round(a.x), Math.round(a.y), 1, 1);
   }
+}
+
+/**
+ * One mound of the super colony's tunnel (3 x 2 art px, drawn on the fine grid): a rounded heap of dug-out earth with
+ * a few lit crumbs on its upper left, a shaded foot and a dark air hole. `i` varies the crumbs from mound to mound.
+ */
+function drawTunnelMound(c: CanvasRenderingContext2D, x: number, y: number, i: number): void {
+  const px = Math.round(x * FINE) / FINE;
+  const py = Math.round(y * FINE) / FINE;
+  c.fillStyle = 'rgba(10,6,3,.3)';
+  c.fillRect(px - 1.25, py + 0.75, 3, 0.5);
+  c.fillRect(px + 1.5, py - 0.25, 0.25, 1);
+  c.fillStyle = 'rgba(70,52,36,.85)';
+  c.fillRect(px - 1.5, py - 0.5, 3, 1);
+  c.fillRect(px - 1.25, py - 0.75, 2.5, 1.5);
+  c.fillRect(px - 0.75, py - 1, 1.5, 2);
+  c.fillStyle = 'rgba(46,33,22,.9)'; // shaded foot
+  c.fillRect(px - 0.75, py + 0.75, 1.75, PX);
+  c.fillRect(px + 0.75, py + 0.5, 0.5, PX);
+  c.fillRect(px + 1.25, py, PX, 0.5);
+  c.fillStyle = 'rgba(125,98,68,.8)'; // lit shoulder towards the light
+  c.fillRect(px - 0.75, py - 1, 1, PX);
+  c.fillRect(px - 1.25, py - 0.75, 0.75, PX);
+  c.fillRect(px - 1.5, py - 0.5, PX, 0.5);
+  c.fillStyle = '#8d7152'; // lit crumbs
+  for (let n = 0; n < 4; n++) {
+    const cx = Math.floor((-1.25 + crumb(i, n) * 1.5) * FINE) / FINE;
+    const cy = Math.floor((-0.9 + crumb(i, n + 9) * 0.6) * FINE) / FINE;
+    c.fillRect(px + cx, py + cy, PX, PX);
+  }
+  c.fillStyle = '#5f4a33';
+  for (let n = 0; n < 3; n++) {
+    const cx = Math.floor((-1 + crumb(i, n + 20) * 2) * FINE) / FINE;
+    const cy = Math.floor((-0.5 + crumb(i, n + 29) * 1) * FINE) / FINE;
+    c.fillRect(px + cx, py + cy, PX, PX);
+  }
+  c.fillStyle = '#14100c';
+  c.fillRect(px - 0.5, py - 0.25, 1, 0.5);
+  c.fillRect(px - 0.25, py - 0.5, 0.5, 1);
+  c.fillStyle = '#2a1c11';
+  c.fillRect(px - 0.25, py - 0.5, 0.5, PX);
 }
 
 const BAYER4 = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];

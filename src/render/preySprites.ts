@@ -27,7 +27,7 @@ import {
 import { drawFood, type Ctx2D } from './sprites';
 import type { CanvasFactory, CanvasLike } from './terrainRender';
 
-/** Snaps a world coordinate to the fine grid (half art pixels). */
+/** Snaps a world coordinate to the fine grid (1 / FINE of an art pixel). */
 const snap = (v: number): number => Math.round(v * FINE) / FINE;
 
 function toCanvas(make: CanvasFactory, px: Uint8ClampedArray): CanvasLike {
@@ -181,13 +181,38 @@ export function caterpillarGrowth(f: FoodItem): number {
   return 1 + 0.5 * Math.max(0, Math.min(1, (f.piecesLeft - base) / (CATERPILLAR_MAX_PIECES - base)));
 }
 
-/** Dust puff offsets per frame in fine px (module constants, nothing allocated per draw): x, y, size. */
+/**
+ * Dust puff per frame (module constants, nothing allocated per draw): x, y of the upper left corner and the diameter of
+ * every little cloud, in fine px. It bursts from a tight clump into a ring of specks.
+ */
 const PUFF: readonly (readonly (readonly [number, number, number])[])[] = [
-  [[-1, -1, 3], [-4, 1, 2], [3, 0, 2], [0, 3, 2], [-2, -4, 2]],
-  [[-6, -2, 2], [5, -1, 2], [-3, 5, 2], [4, 4, 2], [-1, -7, 2], [1, 7, 1]],
-  [[-9, -3, 1], [8, -2, 1], [-5, 8, 1], [7, 7, 1], [-1, -10, 1], [2, 10, 1]],
+  [[-3, -3, 6], [-8, 1, 4], [5, -1, 4], [-1, 5, 4], [-4, -8, 3], [3, -6, 2], [-7, -4, 2]],
+  [[-12, -4, 4], [9, -3, 4], [-6, 9, 3], [8, 8, 3], [-2, -14, 3], [2, 13, 2], [-2, -2, 3], [12, 3, 2], [-11, 5, 2]],
+  [[-18, -6, 2], [16, -4, 2], [-10, 16, 2], [14, 14, 2], [-2, -20, 2], [4, 20, 2], [-13, 5, 1], [9, -13, 1], [-15, -13, 1], [19, 6, 1]],
 ];
 const PUFF_ALPHA = [0.85, 0.6, 0.35];
+const PUFF_COLOUR = '#c9b48a';
+const PUFF_LIGHT = '#e3d2ac';
+
+/** A small round cloud of d x d fine px with its corners cut off (no pixel of it painted twice), lit on the upper left. */
+function puffCloud(c: Ctx2D, x: number, y: number, d: number): void {
+  c.fillStyle = PUFF_COLOUR;
+  if (d < 3) {
+    c.fillRect(x, y, d, d);
+    return;
+  }
+  const k = d >= 6 ? 2 : 1; // how far the corners are cut
+  for (let i = 0; i < k; i++) {
+    c.fillRect(x + k - i, y + i, d - 2 * (k - i), 1);
+    c.fillRect(x + k - i, y + d - 1 - i, d - 2 * (k - i), 1);
+  }
+  c.fillRect(x, y + k, d, d - 2 * k);
+  if (d >= 4) {
+    c.fillStyle = PUFF_LIGHT;
+    c.fillRect(x + k, y + 1, d >> 1, 1);
+    c.fillRect(x + 1, y + k + 1, 1, (d >> 1) - 1);
+  }
+}
 
 /** Tiny 3-frame puff of dust at the place an ant was killed; `age` in seconds (nothing is drawn once it is over). */
 export function drawPuff(c: Ctx2D, x: number, y: number, age: number): void {
@@ -197,7 +222,6 @@ export function drawPuff(c: Ctx2D, x: number, y: number, age: number): void {
   c.translate(snap(x), snap(y));
   c.scale(1 / FINE, 1 / FINE);
   c.globalAlpha = PUFF_ALPHA[k];
-  c.fillStyle = '#c9b48a';
-  for (const [dx, dy, s] of PUFF[k]) c.fillRect(dx, dy, s, s);
+  for (const [dx, dy, s] of PUFF[k]) puffCloud(c, dx, dy, s);
   c.restore();
 }

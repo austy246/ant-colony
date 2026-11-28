@@ -1,8 +1,10 @@
 /**
- * "Podzemí": the underground cross-section. The picture is a fine-pixel scene of the layout's size (320 x 200; in normal
- * mode it grows with the colony, see nestSceneSize) that is composed every frame from a cached soil backdrop, cached tunnel
- * layers and chambers whose radii ease towards the colony's size, then blitted to the canvas centred, with the largest whole
- * zoom that fits (a grown scene that does not fit even 1:1 is scaled down to fit). The world is only read.
+ * "Podzemí": the underground cross-section. The layout, the choreography and the hit mapping work in layout units (320 x 200;
+ * in normal mode the layout grows with the colony, see nestSceneSize). The picture is a scene NEST_FINE times finer (640 x 400
+ * scene pixels for the base layout) that is composed every frame from a cached soil backdrop, cached tunnel layers and cached
+ * layers of the chambers that have reached their size (a chamber that is still growing is painted on its own), then blitted
+ * to the canvas centred, with the largest whole zoom (device pixels per layout unit) that fits (a grown scene that does not
+ * fit even 1:1 is scaled down to fit). The world is only read.
  *
  * The nest follows the colony's NEED: one chamber per queen, as many pantries as the biggest stock ever needed and as many
  * larvae chambers as the most larvae ever waiting. A chamber that becomes needed while the view is visible is dug: its tunnel
@@ -15,9 +17,9 @@ import { chamberFills } from '../sim/nestNeeds';
 import type { World } from '../sim/world';
 import { ANT_CENTER, CALLOW_RGBA, MAJOR_ANT_CENTER } from './antArt';
 import {
-  colonyTint, drawText, floorY, larvaRaster, larvaSlots, LARVA_FRAMES, LARVA_GROW, LARVA_SIZE, LARVA_VARIANTS, MAX_CRUMBS,
-  paintChamberInterior, paintChamberRim, paintCrumbs, paintEggPile, paintFlyRemains, paintGarden, paintTunnelInteriors, paintTunnelRims,
-  pantryCrumbs, renderBackdrop, vignettePixels, VOID_COLOR, type Crumb, type Tint,
+  chamberPixels, colonyTint, EGG_PILE_W, floorY, groundLine, larvaRaster, larvaSlots, LARVA_FRAMES, LARVA_GROW, LARVA_SIZE, LARVA_VARIANTS,
+  MAX_CRUMBS, NEST_FINE, paintCrumbs, paintEgg, paintEggPile, paintFlyRemains, paintGarden, paintLarvaHalo, paintPlate, pantryCrumbs,
+  renderBackdrop, tunnelBounds, tunnelPixels, vignettePixels, VOID_COLOR, type Crumb, type Patch, type Tint,
 } from './nestArt';
 import { MOUTH_RISE, nestAntPose, type NestPose } from './nestChoreo';
 import { labelPlates, MAX_LABELED_CHAMBERS, type Plate } from './nestLabels';
@@ -39,17 +41,18 @@ const defaultMake: CanvasFactory = (w, h) => {
 export const GROW_RATE = 3.2;
 /** Seconds a new chamber takes to be dug (the tunnel grows to it); the chamber then grows from nothing. */
 export const DIG_S = 3;
-/**
- * With more shown chambers than this (only a grown normal-mode nest has them) the chambers that have reached their size are
- * painted once into cached layers instead of every frame; the plan's 18 chambers are always painted directly.
- */
-export const CACHE_CHAMBERS_ABOVE = 18;
+/** Scene pixels per layout unit. */
+const F = NEST_FINE;
 /** At most this many nest ants are drawn (the first ones by id); the rest of a big colony is implied. */
 export const MAX_DRAWN_NEST_ANTS = 60;
 /** At most this many standing ants are drawn in one chamber (they stay at its edges, off the larvae). */
 export const MAX_STANDERS = 6;
-const BOB = [0, 1, 0];
+/** The queen's breathing: her offset in scene px per frame of the period; she lays an egg at the deepest frame. */
+const BOB = [0, 1, 2, 1];
+const BOB_LAY = 2;
 const BOB_PERIOD = 2.7;
+/** How far in front of her centre (scene px) a nurse holds an egg. */
+const EGG_REACH = 7 * F;
 
 export interface NestHud {
   line: string;
@@ -82,10 +85,13 @@ export function nestHud(world: World): NestHud {
 const finite = (v: number, def = 0): number => (Number.isFinite(v) ? v : def);
 
 /**
- * Zoom of a sw x sh scene on a cw x ch canvas: the largest whole zoom that fits, at least 1 (a base-sized picture on a tiny
- * window stays 1:1, cut at the edges, as always). A scene that grew beyond the base picture (normal mode) and does not fit
- * even 1:1 is scaled down to fit exactly (a fraction, drawn smoothed): the new chambers are dug at its far edges, so the
- * player has to see the whole nest.
+ * Zoom of a sw x sh layout on a cw x ch canvas, in device pixels per layout unit: the largest whole zoom that fits, at least 1
+ * (a base-sized picture on a tiny window stays 1:1, cut at the edges, as always). The scene has NEST_FINE pixels per layout
+ * unit, so a scene pixel is zoom / NEST_FINE device pixels: whole at every even zoom, and at an odd zoom the scene pixels
+ * alternate between two whole sizes (everything keeps the size on screen it always had, and a pair of scene pixels is still
+ * exactly `zoom` device pixels). A scene that grew beyond the base picture (normal mode) and does not fit even 1:1 is scaled
+ * down to fit exactly (a fraction, drawn smoothed): the new chambers are dug at its far edges, so the player has to see the
+ * whole nest.
  */
 export function nestZoom(cw: number, ch: number, sw: number, sh: number): number {
   const fit = Math.min(cw / sw, ch / sh);
@@ -93,6 +99,22 @@ export function nestZoom(cw: number, ch: number, sw: number, sh: number): number
   if (fit >= 1) return Math.floor(fit);
   return sw > NEST_W || sh > NEST_H ? fit : 1;
 }
+
+interface Rect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** A chamber painted into the cached chamber layers: what it looked like and where its pixels are. */
+interface CachedChamber extends Rect {
+  ch: Chamber;
+  full: boolean;
+}
+
+/** A pantry whose heap is complete (it only changes while the pantry fills or empties). */
+const fullPantry = (ch: Chamber): boolean => ch.kind === 'pantry' && ch.load >= PANTRY_CAPACITY && ch.rx >= ch.rxMax * 0.4;
 
 /** What the colony needs right now: chamber counts (from the sim) and how full each pantry / larvae chamber is. */
 function needsOf(w: World): {
@@ -124,11 +146,12 @@ export class UndergroundView {
   private ctx: CanvasRenderingContext2D;
   private cw = 1;
   private ch = 1;
+  /** Device pixels per layout unit (see nestZoom). */
   private zoom = 1;
   private ox = 0;
   private oy = 0;
   private t = 0;
-  /** Size of the scene (the layout's width / height): the base picture, grown in normal mode. */
+  /** Size of the layout (width / height in layout units): the base picture, grown in normal mode. The scene canvas is F times larger. */
   private sw = NEST_W;
   private sh = NEST_H;
   private scene: CanvasLike;
@@ -141,7 +164,12 @@ export class UndergroundView {
   private larvaFills: number[] = [];
   private tint: Tint | null = null;
   private vignette: CanvasLike | null = null;
-  private tunnelLayers: { sig: string; rim: CanvasLike; inner: CanvasLike } | null = null;
+  /** Rims and interiors of the dug tunnels; `drawn` = how many points of each tunnel are painted and where the last one is. */
+  private tunnelLayers: { sig: string; rim: CanvasLike; inner: CanvasLike; drawn: Map<string, { n: number; x: number; y: number }> } | null = null;
+  /** Scene-pixel row of the ground line per column (the shaft opens there). */
+  private ground: Int16Array | null = null;
+  /** A canvas the software-painted patches go through on their way to the scene. */
+  private scratch: CanvasLike | null = null;
   private shown = new Map<string, { rx: number; ry: number }>();
   private digs = new Map<string, Dig>();
   private digSeed: number | null = null;
@@ -169,8 +197,9 @@ export class UndergroundView {
   private platesSig = '';
   /** Per shown chamber of this frame: has it reached its target size? */
   private settled: boolean[] = [];
-  /** Rims and interiors (with the crumbs of full pantries) of the settled chambers, when there are many chambers. */
-  private chamberLayers: { sig: string; rim: CanvasLike; inner: CanvasLike; ids: Set<string>; contents: Set<string> } | null = null;
+  /** Rims and interiors (with the crumbs of full pantries) of the settled chambers. */
+  private chamberLayers: { rim: CanvasLike; inner: CanvasLike; drawn: Map<string, CachedChamber> } | null = null;
+  private wanted = new Map<string, Chamber>();
 
   constructor(
     private canvas: HTMLCanvasElement,
@@ -180,14 +209,18 @@ export class UndergroundView {
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('2d context unavailable');
     this.ctx = ctx;
-    this.scene = make(NEST_W, NEST_H);
+    this.scene = make(NEST_W * F, NEST_H * F);
     this.sceneCtx = this.contextOf(this.scene);
     this.antSprites = new AntSprites(make);
     this.callowSprites = new AntSprites(make, CALLOW_RGBA);
     this.resize();
   }
 
-  /** Where the scene (width x height layout units) lies on the canvas (device pixels), for tests and hit mapping. */
+  /**
+   * Where the scene lies on the canvas, for tests and hit mapping: layout point (x, y) is at device pixel
+   * (ox + x * zoom, oy + y * zoom). `width` / `height` are in layout units and `zoom` is device pixels per layout unit
+   * (the scene itself has NEST_FINE pixels per unit, so one scene pixel is zoom / NEST_FINE device pixels).
+   */
   get metrics(): { zoom: number; ox: number; oy: number; width: number; height: number } {
     return { zoom: this.zoom, ox: this.ox, oy: this.oy, width: this.sw, height: this.sh };
   }
@@ -254,16 +287,33 @@ export class UndergroundView {
     this.oy = Math.floor((this.ch - this.sh * this.zoom) / 2);
   }
 
-  /** The nest grew (or another colony has another size): a new scene canvas, backdrop and vignette, then the zoom again. */
+  /**
+   * The nest grew (or another colony has another size): a new scene canvas, backdrop and vignette, then the zoom again. The
+   * cached tunnel and chamber layers are carried over into canvases of the new size (what was dug stays where it is, so only
+   * the new parts get painted); a new colony drops them when its backdrop is made.
+   */
   private setSceneSize(w: number, h: number): void {
     this.sw = w;
     this.sh = h;
-    this.scene = this.make(w, h);
+    this.scene = this.make(w * F, h * F);
     this.sceneCtx = this.contextOf(this.scene);
     this.backdrop = null;
+    this.ground = null;
     this.vignette = null;
-    this.tunnelLayers = null;
-    this.chamberLayers = null;
+    const carry = (old: CanvasLike): CanvasLike => {
+      const cv = this.make(w * F, h * F);
+      this.contextOf(cv).drawImage(old as unknown as CanvasImageSource, 0, 0);
+      return cv;
+    };
+    if (this.tunnelLayers) {
+      this.tunnelLayers.rim = carry(this.tunnelLayers.rim);
+      this.tunnelLayers.inner = carry(this.tunnelLayers.inner);
+      this.tunnelLayers.sig = '';
+    }
+    if (this.chamberLayers) {
+      this.chamberLayers.rim = carry(this.chamberLayers.rim);
+      this.chamberLayers.inner = carry(this.chamberLayers.inner);
+    }
     this.platesSig = '';
     this.place();
   }
@@ -381,25 +431,98 @@ export class UndergroundView {
     return out;
   }
 
+  /** Puts software-painted pixels into a layer canvas, replacing what is there. */
+  private putPixels(c: Ctx2D, data: Uint8ClampedArray, r: Rect): void {
+    if (r.w < 1 || r.h < 1) return;
+    const img = c.createImageData(r.w, r.h);
+    img.data.set(data);
+    c.putImageData(img, r.x, r.y);
+  }
+
+  /** Draws software-painted pixels over what is there (through the scratch canvas: the empty pixels stay as they are). */
+  private blit(c: Ctx2D, data: Uint8ClampedArray, r: Rect): void {
+    if (r.w < 1 || r.h < 1) return;
+    let s = this.scratch;
+    if (!s || s.width < r.w || s.height < r.h) {
+      const size = (have: number, need: number): number => {
+        let v = Math.max(64, have);
+        while (v < need) v *= 2;
+        return v;
+      };
+      s = this.scratch = this.make(size(s?.width ?? 0, r.w), size(s?.height ?? 0, r.h));
+    }
+    this.putPixels(this.contextOf(s), data, { x: 0, y: 0, w: r.w, h: r.h });
+    c.drawImage(s as unknown as CanvasImageSource, 0, 0, r.w, r.h, r.x, r.y, r.w, r.h);
+  }
+
+  /** The part of a rectangle (scene px) that lies in the scene. */
+  private inScene(r: Rect): Rect {
+    const x = Math.max(0, r.x);
+    const y = Math.max(0, r.y);
+    return { x, y, w: Math.max(0, Math.min(this.sw * F, r.x + r.w) - x), h: Math.max(0, Math.min(this.sh * F, r.y + r.h) - y) };
+  }
+
   private ensureStatic(layout: NestLayout, dug: Tunnel[]): void {
     const seed = layout.seed;
+    const W = this.sw * F;
+    const H = this.sh * F;
     if (!this.backdrop || this.backdropSeed !== seed) {
-      this.backdrop = this.canvasFrom(renderBackdrop(this.sw, this.sh, seed, { w: NEST_W, h: NEST_H }), this.sw, this.sh);
+      if (this.backdropSeed !== seed) {
+        // another colony: nothing of the old nest is kept
+        this.tunnelLayers = null;
+        this.chamberLayers = null;
+      }
+      this.backdrop = this.canvasFrom(renderBackdrop(this.sw, this.sh, seed, { w: NEST_W, h: NEST_H }), W, H);
       this.backdropSeed = seed;
+      this.ground = groundLine(seed, W);
       this.tint = colonyTint(seed);
-      this.tunnelLayers = null;
     }
+    // the vignette is soft: one pixel of it per layout unit is enough
     if (!this.vignette) this.vignette = this.canvasFrom({ data: vignettePixels(this.sw, this.sh) }, this.sw, this.sh);
     const sig = `${layout.key}|${dug.map((t) => `${t.to}:${t.points.length}`).join(',')}`;
-    if (this.tunnelLayers?.sig !== sig) {
-      const mouth = layout.entrance.y - MOUTH_RISE;
-      const rim = this.make(this.sw, this.sh);
-      const inner = this.make(this.sw, this.sh);
-      const rc = rim.getContext('2d');
-      const ic = inner.getContext('2d');
-      if (rc) paintTunnelRims(rc, dug, mouth, this.tint!);
-      if (ic) paintTunnelInteriors(ic, dug, mouth, this.tint!);
-      this.tunnelLayers = { sig, rim, inner };
+    if (this.tunnelLayers?.sig === sig) return;
+    // the tunnels changed: repaint only around the new ones and the new part of a tunnel that grew (everything when in doubt)
+    const mouth = layout.entrance.y - MOUTH_RISE;
+    let layers = this.tunnelLayers;
+    let regions: Rect[] | null = [];
+    if (!layers) {
+      layers = this.tunnelLayers = { sig, rim: this.make(W, H), inner: this.make(W, H), drawn: new Map() };
+      regions = null;
+    } else {
+      let seen = 0;
+      for (const t of dug) {
+        const n = t.points.length;
+        const d = layers.drawn.get(t.to);
+        if (d) seen++;
+        if (!d) regions.push(tunnelBounds([t], mouth));
+        else if (d.n === n && (n === 0 || (t.points[n - 1].x === d.x && t.points[n - 1].y === d.y))) continue;
+        else if (n > d.n && d.n > 0 && t.points[d.n - 1].x === d.x && t.points[d.n - 1].y === d.y) {
+          const from = Math.max(0, d.n - 2);
+          regions.push(tunnelBounds([{ ...t, to: '', points: t.points.slice(from), widths: t.widths.slice(from) }], mouth));
+        } else {
+          regions = null;
+          break;
+        }
+      }
+      if (seen !== layers.drawn.size) regions = null;
+    }
+    const rc = this.contextOf(layers.rim);
+    const ic = this.contextOf(layers.inner);
+    if (!regions) {
+      rc.clearRect(0, 0, W, H);
+      ic.clearRect(0, 0, W, H);
+      regions = [{ x: 0, y: 0, w: W, h: H }];
+    }
+    for (const r of regions) {
+      const p = tunnelPixels(dug, mouth, this.tint!, this.ground, this.inScene(r));
+      this.putPixels(rc, p.rim, p);
+      this.putPixels(ic, p.inner, p);
+    }
+    layers.sig = sig;
+    layers.drawn.clear();
+    for (const t of dug) {
+      const q = t.points[t.points.length - 1];
+      layers.drawn.set(t.to, { n: t.points.length, x: q?.x ?? 0, y: q?.y ?? 0 });
     }
   }
 
@@ -444,20 +567,25 @@ export class UndergroundView {
     const layers = this.tunnelLayers!;
     const heads: { p: Pt; dx: number; dy: number }[] = [];
     const digging = this.diggingTunnels(layout, heads);
-    const cached = shown.length > CACHE_CHAMBERS_ABOVE ? this.cachedChambers(layout, shown) : null;
+    // the tunnels being dug are painted together with the dug ones around them, so they join without a seam
+    const dig = digging.length ? tunnelPixels([...dug, ...digging], mouth, tint, this.ground, this.inScene(tunnelBounds(digging, mouth))) : null;
+    const cached = this.cachedChambers(layout, shown);
+    // the chambers that are still growing: painted every frame
+    const growing: Patch[] = [];
+    for (const ch of shown) if (ch.rx > 0.6 && !cached.drawn.has(ch.id)) growing.push(chamberPixels(ch, ch.rx, ch.ry, tint, layout.tunnels));
     c.drawImage(layers.rim as unknown as CanvasImageSource, 0, 0);
-    if (digging.length) paintTunnelRims(c, digging, mouth, tint);
-    if (cached) c.drawImage(cached.rim as unknown as CanvasImageSource, 0, 0);
-    for (const ch of shown) if (ch.rx > 0.6 && !cached?.ids.has(ch.id)) paintChamberRim(c, ch, ch.rx, ch.ry, tint);
+    if (dig) this.blit(c, dig.rim, dig);
+    c.drawImage(cached.rim as unknown as CanvasImageSource, 0, 0);
+    for (const p of growing) this.blit(c, p.rim, p);
     c.drawImage(layers.inner as unknown as CanvasImageSource, 0, 0);
-    if (digging.length) paintTunnelInteriors(c, digging, mouth, tint);
-    if (cached) c.drawImage(cached.inner as unknown as CanvasImageSource, 0, 0);
-    for (const ch of shown) if (ch.rx > 0.6 && !cached?.ids.has(ch.id)) paintChamberInterior(c, ch, ch.rx, ch.ry, tint);
+    if (dig) this.blit(c, dig.inner, dig);
+    c.drawImage(cached.inner as unknown as CanvasImageSource, 0, 0);
+    for (const p of growing) this.blit(c, p.inner, p);
 
     for (const ch of shown) {
       if (ch.rx < ch.rxMax * 0.4) continue;
       if (ch.kind === 'queen') this.drawQueen(c, ch);
-      else if (ch.kind === 'pantry' && !cached?.contents.has(ch.id)) this.drawPantry(c, ch);
+      else if (ch.kind === 'pantry' && !cached.drawn.get(ch.id)?.full) this.drawPantry(c, ch);
     }
     // the player's mushroom gardens grow on the floors of the first pantries
     for (const ch of shown) {
@@ -467,48 +595,69 @@ export class UndergroundView {
     this.drawNestAnts(c, shown);
     // the larvae are drawn over the ants: a crowd never hides them
     for (const ch of shown) if (ch.kind === 'larvae' && ch.rx >= ch.rxMax * 0.4) this.drawLarvae(c, ch, layout);
-    c.drawImage(this.vignette as unknown as CanvasImageSource, 0, 0);
+    c.drawImage(this.vignette as unknown as CanvasImageSource, 0, 0, this.sw * F, this.sh * F);
     this.drawLabels(c, layout, shown, dug);
+  }
+
+  /** Paints a chamber (and the heap of a full pantry) into the chamber layers, only inside `clip` when it is given. */
+  private paintCached(rc: Ctx2D, ic: Ctx2D, ch: Chamber, layout: NestLayout, clip: Rect | null): CachedChamber {
+    const p = chamberPixels(ch, ch.rx, ch.ry, this.tint!, layout.tunnels);
+    const full = fullPantry(ch);
+    if (clip) {
+      for (const k of [rc, ic]) {
+        k.save();
+        k.beginPath();
+        k.rect(clip.x, clip.y, clip.w, clip.h);
+        k.clip();
+      }
+    }
+    this.blit(rc, p.rim, p);
+    this.blit(ic, p.inner, p);
+    if (full) this.drawPantry(ic, ch);
+    if (clip) {
+      rc.restore();
+      ic.restore();
+    }
+    return { ch, full, x: p.x, y: p.y, w: p.w, h: p.h };
   }
 
   /**
    * The cached layers of the settled chambers (a chamber is settled once its shown size reached the target). Chambers never
    * overlap, so painting them into a layer drawn at the place of the per-chamber pass gives the same picture. A full pantry's
-   * crumbs go with it (they only change while it fills or empties). Repainted only when that set or a size changes.
+   * crumbs go with it (they only change while it fills or empties). Only what changed is repainted: a chamber that left the
+   * set (it grows again) or changed is cleared away with its rectangle, the neighbours that reach into that rectangle are
+   * painted again inside it, and the new ones are added.
    */
-  private cachedChambers(layout: NestLayout, shown: Chamber[]): { rim: CanvasLike; inner: CanvasLike; ids: Set<string>; contents: Set<string> } {
-    let sig = layout.key;
-    for (let i = 0; i < shown.length; i++) {
-      const ch = shown[i];
-      if (!this.settled[i] || ch.rx <= 0.6) continue;
-      const full = ch.kind === 'pantry' && ch.load >= PANTRY_CAPACITY && ch.rx >= ch.rxMax * 0.4;
-      sig += `|${ch.id}:${ch.rx.toFixed(2)}:${ch.ry.toFixed(2)}${full ? 'f' : ''}`;
+  private cachedChambers(layout: NestLayout, shown: Chamber[]): { rim: CanvasLike; inner: CanvasLike; drawn: Map<string, CachedChamber> } {
+    const L = (this.chamberLayers ??= { rim: this.make(this.sw * F, this.sh * F), inner: this.make(this.sw * F, this.sh * F), drawn: new Map() });
+    const want = this.wanted;
+    want.clear();
+    for (let i = 0; i < shown.length; i++) if (this.settled[i] && shown[i].rx > 0.6) want.set(shown[i].id, shown[i]);
+    let rc: Ctx2D | null = null;
+    let ic: Ctx2D | null = null;
+    const stale: CachedChamber[] = [];
+    for (const [id, e] of L.drawn) {
+      const ch = want.get(id);
+      if (ch && ch.rx === e.ch.rx && ch.ry === e.ch.ry && ch.cx === e.ch.cx && ch.cy === e.ch.cy && fullPantry(ch) === e.full) continue;
+      stale.push(e);
+      L.drawn.delete(id);
     }
-    if (this.chamberLayers?.sig === sig) return this.chamberLayers;
-    const rim = this.chamberLayers?.rim ?? this.make(this.sw, this.sh);
-    const inner = this.chamberLayers?.inner ?? this.make(this.sw, this.sh);
-    const rc = this.contextOf(rim);
-    const ic = this.contextOf(inner);
-    rc.clearRect(0, 0, this.sw, this.sh);
-    ic.clearRect(0, 0, this.sw, this.sh);
-    const ids = new Set<string>();
-    const contents = new Set<string>();
-    const tint = this.tint!;
-    for (let i = 0; i < shown.length; i++) {
-      const ch = shown[i];
-      if (!this.settled[i] || ch.rx <= 0.6) continue;
-      ids.add(ch.id);
-      paintChamberRim(rc, ch, ch.rx, ch.ry, tint);
-      paintChamberInterior(ic, ch, ch.rx, ch.ry, tint);
+    for (const r of stale) {
+      rc ??= this.contextOf(L.rim);
+      ic ??= this.contextOf(L.inner);
+      rc.clearRect(r.x, r.y, r.w, r.h);
+      ic.clearRect(r.x, r.y, r.w, r.h);
+      for (const e of L.drawn.values()) {
+        if (e.x < r.x + r.w && r.x < e.x + e.w && e.y < r.y + r.h && r.y < e.y + e.h) this.paintCached(rc, ic, e.ch, layout, r);
+      }
     }
-    for (let i = 0; i < shown.length; i++) {
-      const ch = shown[i];
-      if (!ids.has(ch.id) || ch.kind !== 'pantry' || ch.load < PANTRY_CAPACITY || ch.rx < ch.rxMax * 0.4) continue;
-      contents.add(ch.id);
-      this.drawPantry(ic, ch);
+    for (const [id, ch] of want) {
+      if (L.drawn.has(id)) continue;
+      rc ??= this.contextOf(L.rim);
+      ic ??= this.contextOf(L.inner);
+      L.drawn.set(id, this.paintCached(rc, ic, ch, layout, null));
     }
-    this.chamberLayers = { sig, rim, inner, ids, contents };
-    return this.chamberLayers;
+    return L;
   }
 
   private present(): void {
@@ -517,20 +666,26 @@ export class UndergroundView {
     c.fillStyle = VOID_COLOR;
     c.fillRect(0, 0, this.cw, this.ch);
     if (this.cw < 1 || this.ch < 1) return;
-    // whole zooms stay crisp; a grown scene scaled down to fit is smoothed (dropping rows and columns would shred it)
-    c.imageSmoothingEnabled = this.zoom < 1;
+    // scene pixels of one device pixel or more stay crisp; a scene that is scaled down is smoothed (dropping rows and columns
+    // would shred it)
+    c.imageSmoothingEnabled = this.zoom < F;
     c.drawImage(this.scene as unknown as CanvasImageSource, this.ox, this.oy, this.sw * this.zoom, this.sh * this.zoom);
   }
 
   /** A few crumbs of soil thrown back from the head of every tunnel that is being dug. */
   private drawDust(c: Ctx2D, heads: { p: Pt; dx: number; dy: number }[]): void {
     for (const h of heads) {
-      for (let k = 0; k < 4; k++) {
-        const ph = (this.t * 2.4 + k * 0.25) % 1;
-        const x = Math.round(h.p.x - h.dx * ph * 7 + (k - 1.5) * ph * 1.4);
-        const y = Math.round(h.p.y - h.dy * ph * 7 - ph * (1 - ph) * 9 + ph * ph * 4);
+      for (let k = 0; k < 6; k++) {
+        const ph = (this.t * 2.4 + k / 6) % 1;
+        const x = Math.round((h.p.x - h.dx * ph * 7 + (k - 2.5) * ph * 1.1) * F);
+        const y = Math.round((h.p.y - h.dy * ph * 7 - ph * (1 - ph) * 9 + ph * ph * 4) * F);
+        const size = k % 3 === 0 ? 2 : 1;
         c.fillStyle = `rgba(${k % 2 ? '125,98,68' : '90,66,44'},${(1 - ph).toFixed(2)})`;
-        c.fillRect(x, y, 1, 1);
+        c.fillRect(x, y, size, size);
+        if (size === 2) {
+          c.fillStyle = `rgba(160,128,92,${(1 - ph).toFixed(2)})`;
+          c.fillRect(x, y, 1, 1);
+        }
       }
     }
   }
@@ -538,9 +693,9 @@ export class UndergroundView {
   private drawQueen(c: Ctx2D, ch: Chamber): void {
     const index = ch.index;
     const frame = Math.floor((((this.t + index * 0.9) % BOB_PERIOD) / BOB_PERIOD) * BOB.length) % BOB.length;
-    const dy = BOB[frame];
-    const x = Math.round(ch.cx);
-    const y = floorY(ch, ch.ry) - 12 + dy;
+    const floor = floorY(ch, ch.ry) * F;
+    const x = Math.round(ch.cx * F);
+    const y = floor - 12 * F + BOB[frame];
     const flip = index % 2 === 1;
     c.save();
     c.translate(x, y);
@@ -552,9 +707,9 @@ export class UndergroundView {
     }
     c.restore();
     // eggs behind her (fewer while nurses carry some away); one more appears with the "laying" frame
-    const ex = flip ? Math.round(ch.cx + ch.rx * 0.3) : Math.round(ch.cx - ch.rx * 0.3 - 9);
+    const ex = flip ? Math.round((ch.cx + ch.rx * 0.3) * F) : Math.round((ch.cx - ch.rx * 0.3 + 1.5) * F) - EGG_PILE_W;
     const n = this.eggsShown[index] ?? 0;
-    paintEggPile(c, ex, floorY(ch, ch.ry) - 3, n + (frame === 1 && n < 6 ? 1 : 0));
+    paintEggPile(c, ex, floor, n + (frame === BOB_LAY && n < 6 ? 1 : 0));
   }
 
   private larvaSprite(variant: number, frame: number, grow: number): CanvasLike {
@@ -577,15 +732,12 @@ export class UndergroundView {
     void layout;
     slots.forEach((s, k) => {
       if (!insideChamber(here, ch.cx + s.dx, ch.cy + s.dy, -3)) return;
-      const x = Math.round(ch.cx + s.dx);
-      const y = Math.round(ch.cy + s.dy);
+      const x = Math.round((ch.cx + s.dx) * F);
+      const y = Math.round((ch.cy + s.dy) * F);
       const frame = Math.floor(this.t * 1.3 + ((k * 0.618) % 1) * 2) % LARVA_FRAMES;
       if (k === 0 && ch.index === 0) {
         // the next one to hatch: a warm halo and a body that fattens with the hatch progress
-        c.fillStyle = `rgba(255,214,130,${0.05 + 0.12 * frac})`;
-        c.fillRect(x - 8, y - 5, 16, 11);
-        c.fillStyle = `rgba(255,214,130,${0.04 + 0.08 * frac})`;
-        c.fillRect(x - 6, y - 7, 12, 15);
+        paintLarvaHalo(c, x, y, frac);
         const grow = Math.min(LARVA_GROW - 1, Math.round(frac * (LARVA_GROW - 1)));
         c.drawImage(this.larvaSprite(s.variant, frame, grow) as unknown as CanvasImageSource, x - half, y - half);
       } else {
@@ -618,11 +770,7 @@ export class UndergroundView {
     for (const p of this.plates) {
       const s = this.shown.get(p.id);
       if (!s || s.rx < 3) continue;
-      c.fillStyle = 'rgba(18,10,5,.92)';
-      c.fillRect(p.x, p.y, p.w, p.h);
-      c.fillStyle = 'rgba(120,88,52,.9)';
-      c.fillRect(p.x, p.y, p.w, 1);
-      drawText(c, p.text, p.x + 2, p.y + 2, '#ecdcb0', '#120a05');
+      paintPlate(c, p.x * F, p.y * F, p.w * F, p.h * F, p.text);
     }
   }
 
@@ -695,9 +843,9 @@ export class UndergroundView {
         }
       }
       const sprites = p.callow ? this.callowSprites : this.antSprites;
-      const x = Math.round(p.x);
-      const y = Math.round(p.y);
-      // a major has its own, larger sprite (centre pixel 15 instead of 12)
+      const x = Math.round(p.x * F);
+      const y = Math.round(p.y * F);
+      // a major has its own, larger sprite (and its own centre pixel)
       const major = this.majors[this.order[k]];
       const img = sprites.get(p.dir16, p.frame, p.carrying === 'crumb', major) as unknown as CanvasImageSource;
       const off = major ? MAJOR_ANT_CENTER : ANT_CENTER;
@@ -706,19 +854,9 @@ export class UndergroundView {
     }
   }
 
-  /** A small cream egg (2 x 3 fine px, 3 x 2 when the ant walks sideways) held in the jaws, in front of the head. */
+  /** A small cream egg held in the jaws, in front of the head (lying on its side when the ant walks sideways). */
   private drawCarriedEgg(c: Ctx2D, p: NestPose, x: number, y: number): void {
     const a = (p.dir16 * Math.PI) / 8;
-    const ex = x + Math.round(Math.cos(a) * 7);
-    const ey = y + Math.round(Math.sin(a) * 7);
-    const wide = Math.abs(Math.cos(a)) > Math.abs(Math.sin(a));
-    const w = wide ? 3 : 2;
-    const h = wide ? 2 : 3;
-    c.fillStyle = '#efe6c9';
-    c.fillRect(ex - 1, ey - 1, w, h);
-    c.fillStyle = '#b9a67c';
-    c.fillRect(ex - 1, ey - 1 + h - 1, w, 1);
-    c.fillStyle = '#fffaf0';
-    c.fillRect(ex - 1, ey - 1, 1, 1);
+    paintEgg(c, x + Math.round(Math.cos(a) * EGG_REACH), y + Math.round(Math.sin(a) * EGG_REACH), Math.abs(Math.cos(a)) > Math.abs(Math.sin(a)));
   }
 }

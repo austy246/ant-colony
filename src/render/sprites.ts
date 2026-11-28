@@ -8,11 +8,42 @@ export type Ctx2D = CanvasRenderingContext2D;
 
 export const SHADOW = 'rgba(10,6,3,.38)';
 
-/** Snaps a world coordinate to the fine grid (half art pixels), so sprites do not wobble while moving sub-pixel. */
+/** Snaps a world coordinate to the fine grid (1 / FINE of an art pixel), so sprites do not wobble while moving sub-pixel. */
 const snap = (v: number): number => Math.round(v * FINE) / FINE;
+
+const spriteCanvases = new WeakMap<Sprite, HTMLCanvasElement | null>();
+
+/** The sprite prerendered into a canvas of its own (built once); null where no real canvas exists (node, jsdom). */
+function spriteCanvas(spr: Sprite): HTMLCanvasElement | null {
+  let cv = spriteCanvases.get(spr);
+  if (cv !== undefined) return cv;
+  cv = null;
+  if (typeof document !== 'undefined' && typeof ImageData !== 'undefined') {
+    try {
+      const el = document.createElement('canvas');
+      el.width = el.height = spr.size;
+      const ctx = el.getContext('2d');
+      if (ctx) {
+        ctx.putImageData(new ImageData(new Uint8ClampedArray(spr.rgba), spr.size, spr.size), 0, 0);
+        cv = el;
+      }
+    } catch {
+      cv = null;
+    }
+  }
+  spriteCanvases.set(spr, cv);
+  return cv;
+}
 
 /** Draws a prebuilt fine-grid sprite as colour-grouped integer fillRects around the (snapped) world position. */
 function blit(c: Ctx2D, spr: Sprite, x: number, y: number): void {
+  const cv = spriteCanvas(spr);
+  if (cv) {
+    // one drawImage instead of hundreds of runs (a detailed sprite has about a thousand of them)
+    if (c.imageSmoothingEnabled) c.imageSmoothingEnabled = false;
+    c.drawImage(cv, snap(x) - spr.ax / FINE, snap(y) - spr.ay / FINE, spr.size / FINE, spr.size / FINE);
+    return;
+  }
   c.save();
   c.translate(snap(x), snap(y));
   c.scale(1 / FINE, 1 / FINE);
@@ -114,8 +145,8 @@ export function queenCrumbs(digProgress: number): { dx: number; dy: number; colo
 }
 
 /**
- * Queen: about 3x the worker (44 x 26 fine px), all black with subtle highlights, facing right, on the fine grid.
- * Drawn in world coordinates; the dig hole and flying crumbs are scaled to the fine grid as well.
+ * Queen: about 3x the worker, all black with subtle highlights, facing right, on the fine grid.
+ * Drawn in world coordinates; the dig hole and flying crumbs are sized in art pixels and drawn on the fine grid as well.
  */
 export function drawQueen(c: Ctx2D, x: number, y: number, digProgress: number): void {
   c.save();
@@ -132,33 +163,57 @@ export function drawQueen(c: Ctx2D, x: number, y: number, digProgress: number): 
     c.save();
     c.translate(snap(x), snap(y));
     c.scale(1 / FINE, 1 / FINE);
-    for (const k of crumbs) {
-      c.fillStyle = k.color;
-      c.fillRect(Math.round(k.dx * FINE), Math.round(k.dy * FINE), 2, 2);
-    }
+    for (const k of crumbs) crumb(c, Math.round(k.dx * FINE), Math.round(k.dy * FINE), k.color);
     c.restore();
   }
 }
 
-/** [x scale, y scale, x add, y add, colour] of the dig hole's concentric layers (module constant: no per-frame allocation). */
-const HOLE_LAYERS: readonly (readonly [number, number, number, number, string])[] = [
-  [1, 1, 2, 1.5, '#3a2a1b'],
-  [1, 1, 0, 0, '#1b110a'],
-  [0.82, 0.8, 0, 0, '#0e0805'],
-  [0.55, 0.52, 0, 0, '#050302'],
+/** Side of a flying dirt crumb in fine pixels (one art pixel). */
+const CRUMB_SIDE = FINE;
+
+/** One dirt crumb (fine px units, top-left corner): a little clod with its corners knocked off, lit from the upper left. */
+function crumb(c: Ctx2D, x: number, y: number, color: string): void {
+  const s = CRUMB_SIDE;
+  c.fillStyle = color;
+  if (s < 3) {
+    c.fillRect(x, y, s, s);
+    return;
+  }
+  c.fillRect(x + 1, y, s - 2, s);
+  c.fillRect(x, y + 1, s, s - 2);
+  c.fillStyle = 'rgba(255,236,200,.28)';
+  c.fillRect(x + 1, y + 1, 1, 1);
+  c.fillStyle = 'rgba(0,0,0,.3)';
+  c.fillRect(x + 1, y + s - 1, s - 2, 1);
+  c.fillRect(x + s - 1, y + 1, 1, s - 2);
+}
+
+/**
+ * [x scale, y scale, x add, y add, y shift, colour] of the dig hole's concentric layers; the adds and the shift are in art
+ * pixels (module constant: no per-frame allocation). From the outside in: a faint ring of disturbed soil, the trodden rim,
+ * the lip, then the shaft going to black - its darkest part sits a little towards the light, under the near wall.
+ */
+const HOLE_LAYERS: readonly (readonly [number, number, number, number, number, string])[] = [
+  [1, 1, 1.75, 1.25, 0, 'rgba(30,19,10,.3)'],
+  [1, 1, 1, 0.75, 0, '#3a2a1b'],
+  [1, 1, 0.25, 0.25, 0, '#2a1c11'],
+  [1, 1, 0, 0, 0, '#1b110a'],
+  [0.82, 0.8, 0, 0, -0.1, '#0e0805'],
+  [0.55, 0.52, 0, 0, -0.25, '#050302'],
 ];
 
 /** Dark dig hole (fine px units, centred on the origin): scanline ellipses, rim to black. */
 function hole(c: Ctx2D, rx: number, ry: number): void {
-  for (const [sx, sy, ax, ay, col] of HOLE_LAYERS) {
-    const lx = rx * sx + ax;
-    const ly = ry * sy + ay;
+  for (const [sx, sy, ax, ay, shift, col] of HOLE_LAYERS) {
+    const lx = rx * sx + ax * FINE;
+    const ly = ry * sy + ay * FINE;
+    const oy = Math.round(shift * FINE);
     c.fillStyle = col;
     for (let dy = -Math.ceil(ly); dy < Math.ceil(ly); dy++) {
       const ny = (dy + 0.5) / ly;
       if (Math.abs(ny) > 1) continue;
       const half = Math.round(lx * Math.sqrt(1 - ny * ny));
-      if (half > 0) c.fillRect(-half, dy, half * 2, 1);
+      if (half > 0) c.fillRect(-half, dy + oy, half * 2, 1);
     }
   }
 }

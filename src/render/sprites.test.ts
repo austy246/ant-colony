@@ -2,13 +2,17 @@ import { createCanvas } from '@napi-rs/canvas';
 import { describe, expect, it } from 'vitest';
 import type { FoodKind } from '../sim/food';
 import { FINE } from './fine';
-import { ANT_SIZE } from './antArt';
+import { ANT_CENTER, ANT_RGBA, ANT_SIZE, antPixels } from './antArt';
 import { AntSprites, drawAnt, drawFood, drawQueen, SUPER_MAJOR_SCALE, type Ctx2D } from './sprites';
 import type { CanvasLike } from './terrainRender';
 
 const makeCanvas = (w: number, h: number): CanvasLike => createCanvas(w, h) as unknown as CanvasLike;
-const ZOOM = 4; // the game's default zoom: 1 fine pixel = ZOOM / FINE = 2 screen px
+const ZOOM = 4; // the game's default zoom: 1 fine pixel = ZOOM / FINE = 1 screen px
 const CELL = ZOOM / FINE;
+/** Screen px per half art pixel: the unit the prey and queen areas below were measured in (the fine pixel of the old FINE = 2 art). */
+const HALF = ZOOM / 2;
+/** A zoom at which one fine pixel is 2 x 2 screen px, to check that nothing is drawn finer than the fine grid. */
+const ZOOM2 = FINE * 2;
 const ART = 80; // art pixels per test canvas side, anchor in the middle
 const SIZE = ART * ZOOM;
 const AX = ART / 2;
@@ -46,17 +50,29 @@ function bounds(d: Uint8ClampedArray, minAlpha = 1): { x0: number; x1: number; y
   return { x0, x1, y0, y1 };
 }
 
-/** Opaque pixels in fine-pixel units. */
+/** Opaque pixels in half-art-pixel units. */
 function opaqueFine(d: Uint8ClampedArray): number {
   let n = 0;
   for (let i = 3; i < d.length; i += 4) if (d[i] === 255) n++;
-  return n / (CELL * CELL);
+  return n / (HALF * HALF);
 }
 
 function anyPainted(d: Uint8ClampedArray): number {
   let n = 0;
   for (let i = 3; i < d.length; i += 4) if (d[i] > 0) n++;
-  return n / (CELL * CELL);
+  return n / (HALF * HALF);
+}
+
+/** True when every fine pixel of a picture rendered at ZOOM2 is one flat 2 x 2 block (nothing is drawn finer than the fine grid). */
+function onFineGrid(d: Uint8ClampedArray): boolean {
+  const side = ART * ZOOM2;
+  for (let y = 0; y < side; y += 2) {
+    for (let x = 0; x < side; x += 2) {
+      const i = (y * side + x) * 4;
+      for (const j of [i + 4, i + side * 4, i + side * 4 + 4]) for (let k = 0; k < 4; k++) if (d[i + k] !== d[j + k]) return false;
+    }
+  }
+  return true;
 }
 
 const KINDS: FoodKind[] = ['beetle', 'caterpillar', 'fly', 'carrion', 'berry', 'mushroom', 'sugar', 'leaf', 'honeydew', 'redant', 'blackant', 'honey'];
@@ -65,7 +81,7 @@ describe('worker ant (fine grid)', () => {
   const sprites = new AntSprites(makeCanvas);
   const ant = (dir: number, carrying: boolean, x = AX, y = AX, frame = 0): Uint8ClampedArray =>
     render((c) => drawAnt(c, sprites, x, y, dir, frame, carrying));
-  const BLACKS = new Set(['241a12', '4e3d2e', '3a2c20', '1a1410']);
+  const BLACKS = new Set(['241a12', '4e3d2e', '3a2c20', '1a1410', '33271c', '7a6a5a', '150f0a', '0c0806', '120d09']);
 
   it('is fully black (fixed palette, no red, no pale pixels) when not carrying, in every direction and frame', () => {
     for (let dir = 0; dir < 16; dir++) {
@@ -83,25 +99,25 @@ describe('worker ant (fine grid)', () => {
             expect(Math.max(d[i], d[i + 1], d[i + 2])).toBeLessThan(40); // soft shadow only
           }
         }
-        expect(opaque / (CELL * CELL), `dir ${dir} frame ${frame}`).toBeGreaterThan(25);
-        expect(opaque / (CELL * CELL)).toBeLessThan(90);
+        expect(opaque / (CELL * CELL), `dir ${dir} frame ${frame}`).toBeGreaterThan(150);
+        expect(opaque / (CELL * CELL)).toBeLessThan(330);
       }
     }
   });
 
-  it('footprint facing right is about 13-14 fine px (6.5-7 art px) wide and 9-10 fine px tall', () => {
+  it('footprint facing right is about 26-30 fine px (6.5-7.5 art px) wide and 14-19 fine px tall', () => {
     const b = bounds(ant(0, false), 255);
-    expect((b.x1 - b.x0 + 1) / CELL).toBeGreaterThanOrEqual(12);
-    expect((b.x1 - b.x0 + 1) / CELL).toBeLessThanOrEqual(15);
-    expect((b.y1 - b.y0 + 1) / CELL).toBeGreaterThanOrEqual(8);
-    expect((b.y1 - b.y0 + 1) / CELL).toBeLessThanOrEqual(11);
+    expect((b.x1 - b.x0 + 1) / CELL).toBeGreaterThanOrEqual(26);
+    expect((b.x1 - b.x0 + 1) / CELL).toBeLessThanOrEqual(30);
+    expect((b.y1 - b.y0 + 1) / CELL).toBeGreaterThanOrEqual(14);
+    expect((b.y1 - b.y0 + 1) / CELL).toBeLessThanOrEqual(19);
   });
 
   it('carrying adds a pale crumb', () => {
     expect(hash(ant(0, false))).not.toBe(hash(ant(0, true)));
   });
 
-  it('facing left (dir 8) is the exact mirror image of facing right (dir 0) about the ant centre', () => {
+  it('facing left (dir 8) has the exact mirror-image outline of facing right (dir 0) about the ant centre (the shadow falls the same way in both)', () => {
     const a = ant(0, false);
     const b = ant(8, false);
     const cx = AX * ZOOM; // screen column of the centre; pixel column x mirrors to 2 * cx - 1 - x (+ half a fine pixel)
@@ -110,7 +126,7 @@ describe('worker ant (fine grid)', () => {
       for (let x = 0; x < SIZE; x++) {
         const mx = 2 * cx + shift - 1 - x;
         if (mx < 0 || mx >= SIZE) continue;
-        expect(alphaAt(a, x, y) > 0, `${x},${y}`).toBe(alphaAt(b, mx, y) > 0);
+        expect(alphaAt(a, x, y) === 255, `${x},${y}`).toBe(alphaAt(b, mx, y) === 255);
       }
     }
     expect(hash(a)).not.toBe(hash(b));
@@ -121,36 +137,42 @@ describe('worker ant (fine grid)', () => {
     expect(new Set(hs).size).toBe(16);
   });
 
-  it('crumb #e8e0c8 appears only when carrying, on the head side (right for dir 0, left for dir 8, below for dir 4)', () => {
+  it('the pale crumb (#e8e0c8 with its lit and shaded side) appears only when carrying, on the head side (right for dir 0, left for dir 8, below for dir 4)', () => {
+    const PALE = new Set(['e8e0c8', 'c2b698', 'f8f4e6']);
     const crumbs = (d: Uint8ClampedArray): [number, number][] => {
       const xs: [number, number][] = [];
       for (let y = 0; y < SIZE; y++) {
         for (let x = 0; x < SIZE; x++) {
           const i = (y * SIZE + x) * 4;
-          if (d[i] === 0xe8 && d[i + 1] === 0xe0 && d[i + 2] === 0xc8 && d[i + 3] === 255) xs.push([x, y]);
+          if (d[i + 3] === 255 && PALE.has([d[i], d[i + 1], d[i + 2]].map((v) => v.toString(16).padStart(2, '0')).join(''))) xs.push([x, y]);
         }
       }
       return xs;
     };
     expect(crumbs(ant(0, false))).toHaveLength(0);
     expect(crumbs(ant(8, false))).toHaveLength(0);
-    const right = crumbs(ant(0, true));
+    const d0 = ant(0, true);
+    const right = crumbs(d0);
     const left = crumbs(ant(8, true));
     const down = crumbs(ant(4, true));
-    expect(right).toHaveLength(6 * CELL * CELL); // 2 x 3 fine pixels
-    expect(left).toHaveLength(6 * CELL * CELL);
+    // about 4 x 6 fine pixels (the old 2 x 3 at twice the resolution), corners rounded
+    expect(right.length / (CELL * CELL)).toBeGreaterThanOrEqual(20);
+    expect(right.length / (CELL * CELL)).toBeLessThanOrEqual(28);
+    expect(left).toHaveLength(right.length);
+    expect(right.some(([x, y]) => d0[(y * SIZE + x) * 4] === 0xe8)).toBe(true);
     expect(right.every(([x]) => x > AX * ZOOM)).toBe(true);
     expect(left.every(([x]) => x < AX * ZOOM)).toBe(true);
     expect(down.every(([, y]) => y > AX * ZOOM)).toBe(true);
   });
 
-  it('snaps to the half-art-pixel grid: fractional coordinates render like the nearest half pixel', () => {
+  it('snaps to the fine grid (quarter art pixels): fractional coordinates render like the nearest quarter pixel', () => {
     const small = (fn: (c: Ctx2D) => void): number[] => Array.from(render(fn, 2));
     for (const carrying of [false, true]) {
       for (const dir of [0, 3, 8]) {
         const d = (x: number, y: number) => small((c) => drawAnt(c, sprites, x, y, dir, 1, carrying));
         expect(d(20.4, 10.4)).toEqual(d(20.5, 10.5));
-        expect(d(20.2, 10.2)).toEqual(d(20, 10));
+        expect(d(20.3, 10.3)).toEqual(d(20.25, 10.25));
+        expect(d(20.1, 10.1)).toEqual(d(20, 10));
       }
     }
     const d = (x: number, y: number) => small((c) => drawAnt(c, sprites, x, y, 0, 0, false));
@@ -159,11 +181,15 @@ describe('worker ant (fine grid)', () => {
   });
 
   it('is drawn on the fine grid (pixel for pixel), with smoothing off', () => {
-    const d = ant(3, true, AX, AX, 2);
-    for (let y = 0; y < SIZE; y += 2) {
-      for (let x = 0; x < SIZE; x += 2) {
-        const i = (y * SIZE + x) * 4;
-        expect(Array.from(d.slice(i, i + 4))).toEqual(Array.from(d.slice(i + 4, i + 8)));
+    expect(onFineGrid(render((c) => drawAnt(c, sprites, AX, AX, 3, 2, true), ZOOM2))).toBe(true);
+    // ...and at the default zoom one fine pixel is one screen pixel: the sprite's pixels arrive unscaled
+    const d = ant(0, false);
+    const px = antPixels(0, 0, false);
+    for (let y = 0; y < ANT_SIZE; y++) {
+      for (let x = 0; x < ANT_SIZE; x++) {
+        const sx = AX * ZOOM + (x - ANT_CENTER) * CELL;
+        const sy = AX * ZOOM + (y - ANT_CENTER) * CELL;
+        expect(alphaAt(d, sx, sy), `${x},${y}`).toBe(ANT_RGBA[px[y * ANT_SIZE + x]][3]);
       }
     }
   });
@@ -258,17 +284,8 @@ describe('prey sprites (fine grid)', () => {
   });
 
   it('is drawn on the fine grid: no screen pixel pair inside one fine pixel differs', () => {
-    // At zoom 4 one fine pixel is 2 screen px, so all colours change only on even screen coordinates.
-    for (const kind of KINDS) {
-      const d = render((c) => drawFood(c, kind, AX, AX));
-      for (let y = 0; y < SIZE; y += 2) {
-        for (let x = 0; x < SIZE; x += 2) {
-          const a = d.slice((y * SIZE + x) * 4, (y * SIZE + x) * 4 + 4);
-          const b = d.slice((y * SIZE + x + 1) * 4, (y * SIZE + x + 1) * 4 + 4);
-          expect(Array.from(a), `${kind} at ${x},${y}`).toEqual(Array.from(b));
-        }
-      }
-    }
+    // At zoom 2 * FINE one fine pixel is 2 screen px, so all colours change only on even screen coordinates.
+    for (const kind of KINDS) expect(onFineGrid(render((c) => drawFood(c, kind, AX, AX), ZOOM2)), kind).toBe(true);
   });
 
   it('drawFood sugar is not blank', () => {
@@ -302,7 +319,7 @@ describe('queen (fine grid)', () => {
       expect(d[i] > d[i + 1] + 40 && d[i] > d[i + 2] + 40).toBe(false);
       expect(Math.max(d[i], d[i + 1], d[i + 2])).toBeLessThan(110);
     }
-    expect(opaque / (CELL * CELL)).toBeGreaterThan(300);
+    expect(opaque / (HALF * HALF)).toBeGreaterThan(300);
   });
 
   it('is about 3 times the worker: 19 - 27 art px long', () => {
@@ -323,7 +340,9 @@ describe('queen (fine grid)', () => {
     for (let i = 0; i < dig.length; i += 4) {
       if (dig[i + 3] === 255 && none[i + 3] !== 255) newlyOpaque++;
     }
-    expect(newlyOpaque / (CELL * CELL)).toBeGreaterThan(200);
+    expect(newlyOpaque / (HALF * HALF)).toBeGreaterThan(200);
+    // the hole and the crumbs sit on the fine grid too
+    expect(onFineGrid(render((c) => drawQueen(c, AX, AX, 0.5), ZOOM2))).toBe(true);
   });
 
   it('stays inside +-14 art px of its anchor when idle', () => {

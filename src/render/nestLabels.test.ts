@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { chamberLabel, labelPlates, MAX_LABELED_CHAMBERS, type Plate } from './nestLabels';
+import { ACCENT_H, GLYPH_H, NEST_FINE, textWidth } from './nestArt';
+import { chamberLabel, labelPlates, MAX_LABELED_CHAMBERS, PLATE_H, type Plate } from './nestLabels';
 import { nestLayout, type NestLayout } from './nestLayout';
 
 const mk = (seed: number, q: number, p: number, l: number): NestLayout =>
@@ -22,6 +23,18 @@ describe('labelPlates', () => {
     const lt = mk(5, 3, 1, 2);
     const ps = plates(lt);
     expect(ps.map((p) => p.text)).toEqual(lt.chambers.map((c) => ({ queen: 'Královna', larvae: 'Larvy', pantry: 'Spíž' })[c.kind] + (c.kind === 'pantry' ? '' : ` ${c.index + 1}`)));
+  });
+
+  it('sizes a plate (layout units) for its text in the bitmap font, which is drawn NEST_FINE times finer', () => {
+    const lt = mk(5, 3, 2, 2);
+    for (const p of plates(lt)) {
+      // the text (4 units per character less the last gap) with 2 units of margin on each side
+      expect(p.w).toBe(p.text.length * 4 - 1 + 4);
+      expect(p.w * NEST_FINE).toBe(textWidth(p.text) + 4 * NEST_FINE);
+      expect(p.h).toBe(PLATE_H);
+    }
+    // the plate holds a glyph with its accent, an edge line above and a margin below
+    expect(PLATE_H * NEST_FINE).toBeGreaterThanOrEqual(1 + ACCENT_H + GLYPH_H + 2);
   });
 
   it('gives plates for exactly MAX_LABELED_CHAMBERS chambers', () => {

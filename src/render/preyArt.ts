@@ -1,457 +1,543 @@
+/**
+ * Static sprites on the fine grid (FINE = 4 fine pixels per art pixel): the food that does not move, the motionless
+ * variants of the prey, and the queen. Everything is painted with the rotated pixel painter of preyAnim.ts (lit domes
+ * with a rim shadow and a specular shine, tapering limbs, flat shapes), light from the upper left, soft ground shadow
+ * to the lower right. A sprite is anchored on the centre of its opaque bounding box, so an item sits centred on the
+ * point the simulation puts it.
+ */
 import type { FoodKind } from '../sim/food';
+import { dryBeetlePixels, FAT_CATERPILLAR_SIZE, fatCaterpillarPixels, flyPixels, flyShadowPixels, Pix, PREY_SIZE, ramp, restingBeetlePixels, type Deco, type Spec } from './preyAnim';
 import { hash2, Raster, type SpriteGroup } from './raster';
 
-/** Soft shadow colour (down-right of every object). */
-const SH = 'rgba(10,6,3,.38)';
-
 export interface Sprite {
+  /** Colour-grouped horizontal runs relative to the anchor (see Raster.toRuns). */
   groups: SpriteGroup[];
+  /** The same picture as straight-alpha RGBA, size x size (row-major), with the anchor at the corner of pixel (ax, ay). */
+  size: number;
+  ax: number;
+  ay: number;
+  rgba: Uint8ClampedArray;
 }
 
-/** Sprite canvas: 72 x 56 fine px, local (0, 0) in the middle; the final anchor is the opaque bounding-box centre. */
-const newR = (): Raster => new Raster(72, 56, 36, 28);
+// part ids of the painter: what casts the ground shadow and what does not
+const BODY = 1;
+const THIN = 2;
+const SOFT = 3;
+const FLAT = 4;
+const CASTS = 1 << BODY;
 
-type LensCb = (ix: number, iy: number, u: number, v: number, e: number) => void;
+const newP = (n = PREY_SIZE): Pix => new Pix(1, 0, 0, 0, n, (n - 1) / 2);
 
-/**
- * Pointed oval ("lens") of half length L and half width Wd rotated by `ang`; calls cb for every pixel inside with
- * (u along the axis, v across, e = distance to the edge).
- */
-function eachInLens(cx: number, cy: number, L: number, Wd: number, ang: number, cb: LensCb, pow = 1.7): void {
-  const ca = Math.cos(ang);
-  const sa = Math.sin(ang);
-  const ext = Math.ceil(Math.max(L, Wd)) + 1;
-  for (let iy = Math.floor(cy) - ext; iy <= Math.ceil(cy) + ext; iy++) {
-    for (let ix = Math.floor(cx) - ext; ix <= Math.ceil(cx) + ext; ix++) {
-      const dx = ix + 0.5 - cx;
-      const dy = iy + 0.5 - cy;
-      const u = dx * ca + dy * sa;
-      const v = -dx * sa + dy * ca;
-      if (Math.abs(u) > L) continue;
-      const hw = Wd * (1 - Math.pow(Math.abs(u) / L, pow));
-      if (Math.abs(v) <= hw) cb(ix, iy, u, v, hw - Math.abs(v));
-    }
-  }
+function toSprite(rgba: Uint8ClampedArray, n = PREY_SIZE): Sprite {
+  const R = new Raster(n, n);
+  R.data.set(rgba);
+  const b = R.solidBounds();
+  return { groups: R.toRuns(), size: n, ax: Math.round((b.x0 + b.x1) / 2), ay: Math.round((b.y0 + b.y1) / 2), rgba };
 }
 
-function toSprite(R: Raster): Sprite {
-  return { groups: R.toRuns() };
-}
-
-// ---------------------------------------------------------------------------------------------------------------------
-// Beetle: shiny green-black ground beetle, about 24 x 16 fine px, facing right.
-// ---------------------------------------------------------------------------------------------------------------------
-const BEETLE = ['#0b1512', '#14201b', '#1f3a2f', '#2d5446', '#3f7461'];
-
-function buildBeetle(): Sprite {
-  const R = newR();
-  R.ell(2, 3, 13.5, 8, SH);
-  // Six jointed legs (femur out, tibia hooking back), drawn first so the shell overlaps them.
-  const LEG = '#0b130f';
-  for (const s of [-1, 1]) {
-    for (const [xi, k] of [
-      [5, 1],
-      [0, 0],
-      [-6, -1],
-    ] as const) {
-      const kx = xi + k * 2 + 1;
-      R.line(xi, s * 4, kx, s * 9, LEG);
-      R.line(kx, s * 9, xi + k * 5 + 2, s * 7, LEG);
-      R.px(kx, s * 9, '#26382f');
-      R.px(xi + k * 5 + 2, s * 7 + s, LEG);
-    }
+/** `top` blended over `under` (two straight-alpha RGBA grids of the same size). */
+function over(under: Uint8ClampedArray, top: Uint8ClampedArray): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(under);
+  for (let i = 0; i < out.length; i += 4) {
+    const ta = top[i + 3] / 255;
+    if (ta === 0) continue;
+    const ua = out[i + 3] / 255;
+    const oa = ta + ua * (1 - ta);
+    for (let k = 0; k < 3; k++) out[i + k] = (top[i + k] * ta + out[i + k] * ua * (1 - ta)) / oa;
+    out[i + 3] = oa * 255;
   }
-  // Elytra: dome with grainy metallic shading.
-  R.dome(-3, 0, 10.5, 7.2, BEETLE, { jitter: 0.1, seed: 11, bias: 0.02 });
-  // Seam and striae (dark dashes parallel to the seam).
-  for (let x = -13; x <= 6; x++) {
-    R.px(x, 0, '#0a1511');
-    if ((x + 20) % 3 !== 0) {
-      R.px(x, -4, '#0d1a15', 0.85);
-      R.px(x, 3, '#0d1a15', 0.85);
-    }
-  }
-  // Shine.
-  R.ell(-7, -4.5, 3.4, 1.3, '#8fc9b2', 0.75);
-  R.px(-9, -4.5, '#e6f6ee');
-  R.px(-8, -4.5, '#e6f6ee');
-  R.px(-5, -2.5, '#6aa78f');
-  R.px(5, 3, '#2f5a4a');
-  // Pronotum (the plate behind the head).
-  R.dome(7, 0, 4.4, 5.4, ['#08100d', '#101b16', '#1a2f26', '#26443a'], { jitter: 0.08, seed: 5 });
-  R.px(5, -3, '#4f8a74');
-  // Head with eyes and mandibles.
-  R.dome(12.5, 0, 3.4, 3.4, ['#060b09', '#0d1612', '#16241e', '#203a30'], { seed: 3 });
-  R.px(13, -2, '#d6e2dc');
-  R.px(13, 1, '#d6e2dc');
-  R.px(14, -2, '#030504');
-  R.px(14, 1, '#030504');
-  R.line(15, -1, 17, -2, '#0b130f');
-  R.line(15, 0, 17, 1, '#0b130f');
-  // Antennae with club ends.
-  R.line(14, -3, 17, -6, '#0b130f');
-  R.line(17, -6, 20, -6, '#0b130f');
-  R.px(20, -7, '#1a2a23');
-  R.px(21, -6, '#1a2a23');
-  R.line(14, 3, 17, 6, '#0b130f');
-  R.line(17, 6, 20, 6, '#0b130f');
-  R.px(20, 6, '#1a2a23');
-  R.px(21, 6, '#1a2a23');
-  return toSprite(R);
+  return out;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Caterpillar: 7 stripy green segments with tiny feet, brown head with eyes, facing left.
+// The prey that can also lie still: the same models as the living ones (preyAnim.ts) in a resting pose.
 // ---------------------------------------------------------------------------------------------------------------------
-const CAT = ['#3a5a1a', '#4f7022', '#79a93a', '#8fc24a', '#c5e58a'];
 
-function buildCaterpillar(): Sprite {
-  const R = newR();
-  const seg = (i: number): { x: number; y: number } => ({ x: i * 6, y: Math.round(Math.sin(i * 0.8) * 2.6) });
-  for (let i = 0; i < 7; i++) {
-    const p = seg(i);
-    R.ell(p.x + 2, p.y + 3.5, 5.6, 3.8, SH);
-  }
-  for (let i = 6; i >= 0; i--) {
-    const { x, y } = seg(i);
-    // Tiny feet (two pairs of dark dots on the underside).
-    R.px(x - 2, y + 5, '#2c4212');
-    R.px(x - 2, y + 6, '#2c4212');
-    R.px(x + 2, y + 5, '#2c4212');
-    R.px(x + 2, y + 6, '#2c4212');
-    R.dome(x, y, 5.6, 5.2, CAT, { bias: i % 2 ? -0.04 : 0.06, jitter: 0.06, seed: 20 + i });
-    // Segment crease on the head-side edge and a dorsal highlight stripe.
-    R.eachInEllipse(x, y, 5.6, 5.2, (ix, iy, nx, ny) => {
-      if (nx < -0.74 && Math.abs(ny) < 0.85) R.px(ix, iy, '#3a5a1a', 0.85);
-    });
-    R.px(x - 1, y - 4, '#d9f0a0');
-    R.px(x, y - 4, '#d9f0a0');
-    R.px(x + 1, y - 3, '#b4d870');
-    if (i % 3 === 1) {
-      R.px(x, y, '#f0e27a');
-      R.px(x + 1, y, '#f0e27a');
-    }
-    R.px(x + 2, y + 2, '#2c4212');
-  }
-  // Head.
-  const hx = -7;
-  R.ell(hx + 2, 3.5, 4.8, 3.6, SH);
-  R.dome(hx, 0, 4.6, 4.4, ['#3a1f0c', '#5a3416', '#7a4a22', '#9a6130', '#b57a44'], { seed: 7, jitter: 0.06 });
-  R.px(hx - 3, -1, '#14100c');
-  R.px(hx - 3, 0, '#14100c');
-  R.px(hx - 3, 2, '#14100c');
-  R.px(hx - 3, 3, '#14100c');
-  R.px(hx - 3, -2, '#f2ede0');
-  R.px(hx - 3, 1, '#f2ede0');
-  R.px(hx - 5, 1, '#2a1a0c');
-  R.px(hx - 5, 2, '#2a1a0c');
-  R.line(hx - 2, -4, hx - 4, -6, '#2a1a0c');
-  R.line(hx + 1, -4, hx, -6, '#2a1a0c');
-  return toSprite(R);
+/** Beetle: shiny green-black ground beetle standing still, facing right. */
+const buildBeetle = (): Sprite => toSprite(restingBeetlePixels());
+
+/** Caterpillar: a fat, well-fed one; seven green segments, brown head, facing left. */
+const buildCaterpillar = (): Sprite => toSprite(fatCaterpillarPixels(), FAT_CATERPILLAR_SIZE);
+
+/** Fly: red-eyed grey fly with its wings folded, on its shadow, facing right. */
+const buildFly = (): Sprite => toSprite(over(flyShadowPixels(), flyPixels(0, 0)));
+
+/** Carrion: a dead, dried-out beetle lying on its back with curled legs, grey-brown, head to the right. */
+const buildCarrion = (): Sprite => toSprite(dryBeetlePixels());
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Leaves (the food leaf and the one behind the berries): a pointed blade with a midrib, slanted veins and a toothed edge.
+// ---------------------------------------------------------------------------------------------------------------------
+interface LeafColours {
+  dark: string;
+  lit: string;
+  shine: string;
+  rib: string;
+  vein: string;
+  edge: string;
+}
+
+/** Half width of a leaf blade along its length (0 at both ends, widest a little before the middle), 1 = the widest place. */
+const leafHalf = (s: number): number => 1 - Math.pow(Math.abs(2 * Math.pow(s, 0.85) - 1), 1.8);
+
+function paintLeaf(p: Pix, bx: number, by: number, ang: number, L: number, W: number, id: number, c: LeafColours): void {
+  // the half of the blade whose side of the midrib faces the light is the lighter one
+  const lit = Math.sin(ang) * 0.5 - Math.cos(ang) * 0.62 > 0 ? 1 : -1;
+  p.shape(
+    bx,
+    by,
+    ang,
+    L,
+    (s) => W * leafHalf(s),
+    (u, v, hw): Deco | undefined => {
+      const e = hw - Math.abs(v);
+      if (e < 1.3 && u > 4 && u < L - 3 && Math.floor(u / 2) % 2 === 0) return undefined; // the teeth of the edge
+      if (Math.abs(v) < 0.7) return [c.rib];
+      if (e < 1.1) return [c.edge];
+      const w = u - Math.abs(v) * 1.1; // the side veins run outwards and towards the tip
+      if (((w % 5.5) + 5.5) % 5.5 < 0.9 && u > 3) return [c.vein];
+      const up = v * lit > 0;
+      if (up && Math.abs(v) > hw * 0.3 && Math.abs(v) < hw * 0.58 && u > L * 0.25 && u < L * 0.8) return [c.shine];
+      return [up ? c.lit : c.dark];
+    },
+    id,
+  );
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Fly: red-eyed grey fly with veined translucent wings and bristly legs, facing right.
+// Berry: a cluster of seven glossy red berries (each with a highlight and its little dark calyx) on a toothed leaf.
 // ---------------------------------------------------------------------------------------------------------------------
-const FLY = ['#0f1214', '#1c1f22', '#2b3033', '#3e4549', '#5b6165'];
-
-function buildFly(): Sprite {
-  const R = newR();
-  R.ell(3, 4, 10, 5.5, SH);
-  // Legs: thin, jointed, with a bristle pixel at the knee.
-  const LEG = '#16181a';
-  for (const s of [-1, 1]) {
-    for (const [xi, k] of [
-      [4, 1],
-      [0, 0],
-      [-4, -1],
-    ] as const) {
-      const kx = xi + k * 3;
-      R.line(xi, s * 3, kx, s * 7, LEG);
-      R.line(kx, s * 7, kx + k * 3 + 1, s * 9, LEG);
-      R.px(kx + 1, s * 7, '#3e4549');
-      R.px(kx - 1, s * 8, LEG);
-    }
-  }
-  // Wings (behind the body): translucent, outlined, with veins.
-  for (const s of [-1, 1]) {
-    const ang = Math.atan2(s * 0.64, -0.76);
-    eachInLens(-8, s * 8, 8.2, 3.5, ang, (ix, iy, u, v, e) => {
-      let col = 'rgba(214,232,246,.40)';
-      if (e < 0.95) col = 'rgba(140,160,176,.8)';
-      else if (Math.abs(v) < 0.5) col = 'rgba(120,142,158,.8)'; // main vein
-      else if (Math.abs(Math.abs(v) - 1.7) < 0.5 && u > -4 && u < 3) col = 'rgba(130,150,165,.6)';
-      else if (u > 1 && u < 4 && v * s < -0.4) col = 'rgba(250,253,255,.55)'; // sheen
-      R.px(ix, iy, col);
-    });
-  }
-  // Abdomen with dark bands.
-  R.dome(-6, 0, 6.6, 4.8, FLY, { jitter: 0.1, seed: 31, bias: -0.04 });
-  for (const bx of [-9, -5, -2]) for (let y = -3; y <= 3; y++) R.px(bx, y, '#0a0c0d', 0.75);
-  R.px(-8, -3, '#7b8288');
-  R.px(-7, -3, '#7b8288');
-  // Thorax with two dark stripes.
-  R.dome(1.5, 0, 4.8, 4.4, FLY, { jitter: 0.1, seed: 32, bias: 0.04 });
-  for (let x = -1; x <= 4; x++) {
-    R.px(x, -1, '#16191b', 0.8);
-    R.px(x, 1, '#16191b', 0.8);
-  }
-  R.px(0, -3, '#8d949a');
-  R.px(1, -3, '#8d949a');
-  // Head with big red eyes.
-  R.dome(7, 0, 3.2, 3.6, ['#0f1214', '#1c1f22', '#2b3033', '#3e4549'], { seed: 33 });
-  for (const s of [-1, 1]) {
-    R.dome(7.5, s * 2.6, 2.3, 2.0, ['#4a0c0c', '#7a1414', '#a02a2a', '#c04545'], { seed: 34, jitter: 0.1 });
-  }
-  R.px(7, -4, '#f2a0a0');
-  R.px(7, 1, '#f2a0a0');
-  R.px(10, 0, '#16181a'); // proboscis tip
-  R.px(11, 0, '#16181a');
-  return toSprite(R);
-}
-
-// ---------------------------------------------------------------------------------------------------------------------
-// Carrion: a dead, dried-out beetle lying on its back with curled legs, grey-brown, head to the right.
-// ---------------------------------------------------------------------------------------------------------------------
-function buildCarrion(): Sprite {
-  const R = newR();
-  R.ell(2, 4, 16, 9.5, SH);
-  // Legs curled up over the belly: femur out, tibia curling back in; lit joints so they read against the soil.
-  const LEG = '#5a4a38';
-  for (const s of [-1, 1]) {
-    for (const [xi, k] of [
-      [5, 1],
-      [-1, 0],
-      [-7, -1],
-    ] as const) {
-      const kx = xi + k * 4 + (k === 0 ? 1 : 0);
-      R.line(xi, s * 6, kx, s * 11, LEG, 2);
-      R.line(kx, s * 11, kx + k * 3 - 1, s * 12, LEG);
-      R.line(kx + k * 3 - 1, s * 12, kx + k * 2 - 3, s * 9, LEG);
-      R.px(kx - 1, s * 10, '#8a7656');
-      R.px(kx + k * 2 - 3, s * 9, '#2a2219');
-      R.px(kx + 1, s * 11 + s, '#2a2219', 0.8);
-    }
-  }
-  // Belly (underside): clean ridged plates.
-  R.dome(-2, 0, 12.5, 8.6, ['#3b3226', '#4f4234', '#6a5a46', '#857158', '#a89476'], { jitter: 0.07, seed: 41, bias: -0.1 });
-  for (const bx of [-9, -5, -1, 3, 7]) {
-    for (let y = -7; y <= 7; y++) {
-      const edge = Math.abs(y) / 7.5;
-      const px = bx + Math.round(edge * edge * (bx < -1 ? -2 : 2));
-      R.px(px, y, '#2a2219', 0.85);
-      R.px(px + 1, y, '#a08a6a', 0.5);
-    }
-  }
-  for (let x = -12; x <= 10; x++) R.px(x, 0, '#2a2219', 0.6); // central keel
-  R.px(-8, -6, '#b8a484');
-  R.px(-7, -6, '#b8a484');
-  R.px(-6, -6, '#b8a484', 0.7);
-  // Dry mould specks.
-  for (const [mx, my] of [
-    [-4, 3],
-    [3, -3],
-    [-9, 2],
-  ]) {
-    R.px(mx, my, '#c4bda0', 0.85);
-  }
-  // Head with mandibles and limp antennae.
-  R.dome(13.5, 0, 3.8, 3.8, ['#241d14', '#3b3226', '#4f4234', '#6a5a46'], { seed: 42 });
-  R.line(16, -2, 19, -3, '#241d14');
-  R.line(16, 2, 19, 3, '#241d14');
-  R.line(15, -4, 18, -7, '#5a4a38');
-  R.line(18, -7, 21, -6, '#5a4a38');
-  R.line(15, 4, 18, 7, '#5a4a38');
-  R.line(18, 7, 21, 8, '#5a4a38');
-  R.px(14, -1, '#14100c');
-  R.px(14, 1, '#14100c');
-  return toSprite(R);
-}
-
-// ---------------------------------------------------------------------------------------------------------------------
-// Berry: a cluster of seven raspberries with highlights and a serrated leaf.
-// ---------------------------------------------------------------------------------------------------------------------
-const BERRY_PTS: [number, number][] = [
+const BERRY_PTS: readonly (readonly [number, number])[] = [
   [0, 0],
-  [6, -2],
-  [-6, -2],
-  [2, 6],
-  [-4, 6],
-  [8, 4],
-  [0, -6],
+  [12, -4],
+  [-12, -4],
+  [4, 12],
+  [-8, 12],
+  [16, 8],
+  [0, -12],
 ];
-const BERRY = ['#5a0c18', '#8a1226', '#a81830', '#cf2a45', '#e8566c'];
-const LEAF = ['#2b4a18', '#3d6023', '#4f7a2e', '#68964a'];
+/** Where the calyx sits on each berry (they are turned every which way). */
+const CALYX: readonly (readonly [number, number])[] = [
+  [3, 2],
+  [-2, 3],
+  [2, -1],
+  [-1, 3],
+  [3, 3],
+  [1, 2],
+  [-3, 1],
+];
+const BERRY = ramp(['#3e0810', '#5a0c18', '#74101f', '#8a1226', '#a81830', '#c22240', '#d83a52', '#e8566c']);
+const BERRY_SPEC: Spec = [
+  [0.95, '#f39aa8', 0.8],
+  [0.982, '#fff0f2'],
+];
+const BERRY_LEAF: LeafColours = { dark: '#3d6023', lit: '#4f7a2e', shine: '#5c8a38', rib: '#8ab060', vein: '#68964a', edge: '#2b4a18' };
 
 function buildBerry(): Sprite {
-  const R = newR();
-  R.ell(2, 4, 12, 7, SH);
-  // Leaf behind the berries, with a serrated edge, midrib and veins.
-  eachInLens(-9, -8, 8, 3.6, -0.6, (ix, iy, u, v, e) => {
-    const serr = e < 1.1 && ((ix + iy) & 1) === 0 && Math.abs(u) < 6;
-    if (serr) return;
-    let col = v < -0.3 ? LEAF[2] : LEAF[1];
-    if (Math.abs(v) < 0.5) col = LEAF[3];
-    else if (e > 1 && (Math.floor((Math.abs(u) + Math.abs(v)) / 2.2) & 1) === 0 && Math.abs(v) > 0.8) col = LEAF[0];
-    if (e < 1.0) col = v < 0 ? LEAF[3] : LEAF[0];
-    R.px(ix, iy, col);
-  });
-  R.line(-5, -6, -1, -3, '#2b4a18'); // stalk
-  const order = [...BERRY_PTS].sort((p, q) => p[1] - q[1]);
-  for (const [bx, by] of order) {
-    R.ell(bx + 1, by + 1.5, 4.3, 4.3, 'rgba(40,0,10,.45)');
-    R.dome(bx, by, 4.2, 4.2, BERRY, { bias: 0.02 });
-    // Drupelet texture.
-    R.eachInEllipse(bx, by, 4.2, 4.2, (ix, iy) => {
-      if ((ix + iy * 2) % 4 === 0 && hash2(ix, iy, 9) < 0.6) R.px(ix, iy, '#7a1022', 0.55);
+  const p = newP();
+  paintLeaf(p, -4, -8, Math.PI + 0.62, 29, 7.8, FLAT, BERRY_LEAF);
+  p.limb(
+    [
+      [-6, -9],
+      [1, -3],
+    ],
+    [1.6, 1.6],
+    '#2b4a18',
+    THIN,
+    '#4f7a2e',
+  );
+  const order = BERRY_PTS.map((q, i) => [q[0], q[1], i] as const).sort((a, b) => a[1] - b[1]);
+  for (const [bx, by, i] of order) {
+    // the shade a berry throws on the ones behind it
+    p.blob(bx + 1.5, by + 2.5, 8.9, 8.9, ramp(['#28000a']), { id: SOFT, alpha: 0.42 });
+    p.blob(bx, by, 8.4, 8.4, BERRY, {
+      id: BODY,
+      rim: 0.42,
+      bias: 0.02,
+      spec: BERRY_SPEC,
+      deco: (_mx, _my, _ox, _oy, nx, ny) => {
+        const k = nx * 0.62 + ny * 0.78; // light bounced back from the ground into the shaded side
+        return k > 0.7 && k < 0.9 ? ['#c8405a', 0.4] : undefined;
+      },
     });
-    R.px(bx - 2, by - 2, '#f9a8b4');
-    R.px(bx - 1, by - 3, '#ffd5da');
+    const [cx, cy] = [bx + CALYX[i][0], by + CALYX[i][1]];
+    p.put(cx, cy, '#3a0810', 1, BODY, BODY);
+    for (const [ox, oy] of [
+      [-1, -1],
+      [1, -1],
+      [-1, 1],
+      [1, 1],
+    ]) {
+      p.put(cx + ox, cy + oy, '#3a0810', 0.5, BODY, BODY);
+    }
   }
-  return toSprite(R);
+  p.shadow(4, 6, CASTS);
+  return toSprite(p.d);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Mushroom: a chunk of brown cap with cream gills, a pale stem and spots.
+// Mushroom: a brown, warty cap seen a little from below (cream gills running from the stem to the rim), a pale stem with
+// a ring, crumbs of soil at its foot.
 // ---------------------------------------------------------------------------------------------------------------------
-const CAP = ['#4a2a12', '#6b4222', '#8a5a2c', '#b0773a', '#cf9a58'];
+const CAP = ramp(['#3a200c', '#4a2a12', '#5c361a', '#6b4222', '#7c4e28', '#8a5a2c', '#a06a34', '#b0773a', '#c48c4c', '#d6a264']);
+const CAP_SPEC: Spec = [
+  [0.972, '#e2b278', 0.6],
+  [0.99, '#f2d8a8', 0.9],
+];
+const WART = ramp(['#b89c70', '#d8c49c', '#f0e0c0', '#fffaf0']);
+const STEM = ['#8a7a5e', '#a8987a', '#c4b594', '#dccfae', '#eadfc3', '#f6edd6', '#fff8e6'];
 
 function buildMushroom(): Sprite {
-  const R = newR();
-  R.ell(2, 5, 14, 5, SH);
-  // Stem with soil at the foot.
-  R.dome(0, 4, 3.4, 6.4, ['#a8987a', '#c4b594', '#eadfc3', '#fff8e6'], { jitter: 0.05, seed: 51, bias: -0.05 });
-  for (let y = 0; y < 9; y += 3) R.px(-2, y + 1, '#a8987a', 0.8);
-  for (const [sx, sy] of [
-    [-5, 10],
-    [4, 10],
-    [-3, 11],
-    [2, 11],
-    [6, 9],
-  ]) {
-    R.px(sx, sy, '#4a3524');
-    R.px(sx + 1, sy, '#3e2c1d');
-  }
-  // Cap.
-  R.dome(0, -2, 12.5, 7.6, CAP, { jitter: 0.08, seed: 52, bias: 0.0 });
-  // Gills strip under the lower rim.
-  R.eachInEllipse(0, -2, 12.5, 7.6, (ix, iy, _nx, ny) => {
-    if (ny > 0.55) {
-      const col = ((ix + 40) & 1) === 0 ? '#b79c68' : '#e3d3a8';
-      R.px(ix, iy, ny > 0.82 ? '#8a7048' : col);
-    }
-  });
-  // Spots (little warts with a lit corner) and a shine.
-  for (const [sx, sy, r] of [
-    [-6, -4, 1.6],
-    [-1, -7, 1.3],
-    [5, -4, 1.7],
-    [8, -1, 1.2],
-    [-9, -1, 1.1],
-    [2, -2, 1.2],
+  const p = newP();
+  const RIM_Y = 3;
+  // the dome of the cap (only what is above the rim)
+  p.blob(0, RIM_Y, 25, 22, CAP, { id: BODY, seed: 52, jitter: 0.04, rim: 0.3, bias: 0.02, spec: CAP_SPEC, clip: (_mx, my) => my <= RIM_Y });
+  // warts: pale flecks, flatter towards the edge of the dome
+  for (const [wx, wy, r] of [
+    [-9, -9, 3.2],
+    [2, -13.5, 2.5],
+    [11, -8, 3],
+    [18, -1.5, 2.2],
+    [-18, -3, 2.3],
+    [1, -5, 2.4],
+    [-7, -1, 1.7],
+    [9, 0, 1.6],
+    [-13, -13, 1.5],
   ] as const) {
-    R.ell(sx, sy, r, r * 0.8, '#f0e0c0');
-    R.px(sx - 1, sy - 1, '#fffaf0');
-    R.px(sx + 1, sy, '#c4a878', 0.6);
+    p.blob(wx, wy, r, r * 0.74, WART, { id: BODY, rim: 0.5 });
   }
-  R.px(-8, -5, '#e8b87a');
-  R.px(-7, -6, '#e8b87a');
-  R.px(-6, -7, '#e8b87a');
-  return toSprite(R);
-}
-
-// ---------------------------------------------------------------------------------------------------------------------
-// Sugar: a small white cube (front face, shaded right side, light top) with a tiny highlight.
-// ---------------------------------------------------------------------------------------------------------------------
-const SUGAR = '#f2efe6';
-const SUGAR_SHADE = '#cfc9b8';
-
-function buildSugar(): Sprite {
-  const R = newR();
-  R.ell(2, 5, 8, 3.2, SH);
-  R.rect(-5, -3, 8, 8, SUGAR); // front face
-  R.rect(3, -3, 3, 8, SUGAR_SHADE); // right side
-  R.rect(-5, 4, 11, 1, SUGAR_SHADE); // lower edge
-  R.rect(-4, -5, 9, 2, '#fbf9f2'); // top face
-  R.rect(5, -5, 1, 2, SUGAR_SHADE);
-  R.px(-4, -2, '#ffffff'); // highlight
-  R.px(-3, -2, '#ffffff');
-  R.px(-1, 1, SUGAR_SHADE, 0.6); // grain
-  R.px(1, 2, SUGAR_SHADE, 0.6);
-  return toSprite(R);
-}
-
-// ---------------------------------------------------------------------------------------------------------------------
-// Leaf: a green leaf with a pale midrib and a darker rim, lying slightly tilted. (Drawn smaller as it is eaten, see drawPreyItem.)
-// ---------------------------------------------------------------------------------------------------------------------
-function buildLeaf(): Sprite {
-  const R = newR();
-  R.ell(2, 4, 11, 4, SH);
-  eachInLens(0, 0, 14, 8, -0.4, (ix, iy, _u, v, e) => {
-    R.px(ix, iy, Math.abs(v) < 0.8 ? '#b3c96a' : e < 1.2 ? '#2f5a22' : (ix + iy) & 1 ? '#4c8a34' : '#5a9a3c');
+  // the underside: gills radiating from the stem, darker under the far half of the cap, the rolled rim in front
+  p.blob(0, RIM_Y, 25, 6.6, ramp(['#b39a66']), {
+    id: BODY,
+    deco: (_mx, _my, _ox, _oy, nx, ny) => {
+      const rr = nx * nx + ny * ny;
+      if (rr > 0.8) return [ny < -0.2 ? '#4a2a12' : nx > 0.45 ? '#5c361a' : nx < -0.5 ? '#a06a34' : '#7c4e28'];
+      const gill = Math.floor(((Math.atan2(ny, nx) + Math.PI) / Math.PI) * 23) & 1;
+      if (ny < -0.05) return [gill ? '#a48c5e' : '#85704a'];
+      if (nx > 0.3) return [gill ? '#c2ae80' : '#9c8454'];
+      return [gill ? '#e3d3a8' : '#b79c68'];
+    },
   });
-  return toSprite(R);
+  // the stem: a column lit from the left, shaded under the cap, with a ragged ring and fine fibres
+  p.shape(
+    0,
+    RIM_Y - 0.5,
+    Math.PI / 2,
+    20,
+    (s) => (5 + 1.9 * s * s) * (s > 0.86 ? Math.sqrt(1 - ((s - 0.86) / 0.14) ** 2 * 0.7) : 1),
+    (u, v, hw): Deco | undefined => {
+      const x = -v / hw; // -1 = left edge, 1 = right edge
+      let k = Math.floor((1 - Math.abs(x + 0.35) / 1.35) * 7);
+      if (u < 3.5) k -= 2;
+      const ring = u > 5 && (u < 7.2 || (u < 8.4 && (Math.round(v) & 1) === 0));
+      if (ring) k += 2;
+      else if (u >= 7.2 && u < 9.4) k -= 1;
+      else if (hash2(Math.round(v), 0, 5) < 0.3 && u > 9) k -= 1;
+      return [STEM[Math.max(0, Math.min(6, k))]];
+    },
+    BODY,
+  );
+  // crumbs of soil at the foot
+  for (const [sx, sy] of [
+    [-9, 20],
+    [-6, 22],
+    [7, 21],
+    [4, 23],
+    [11, 19],
+    [-3, 23],
+  ]) {
+    p.put(sx, sy, '#5a432c', 1, THIN);
+    p.put(sx + 1, sy, '#3e2c1d', 1, THIN);
+    p.put(sx, sy + 1, '#3e2c1d', 1, THIN);
+  }
+  p.shadow(4, 6, CASTS);
+  return toSprite(p.d);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Honeydew: a glossy amber droplet.
+// Sugar: a white lump (lit top, front face, shaded right side) of sparkling crystals, with a few loose grains beside it.
 // ---------------------------------------------------------------------------------------------------------------------
+function buildSugar(): Sprite {
+  const p = newP();
+  const D = 5; // depth of the lump in pixels
+  const face = (x: number, y: number, base: string, lightC: string, darkC: string, seed: number): void => {
+    // crystal facets: little flat flecks, lighter and darker than the face they sit in
+    const h = hash2(x >> 1, y, seed);
+    const g = hash2(x, y >> 1, seed + 7);
+    p.put(x, y, h < 0.16 ? lightC : g < 0.16 ? darkC : base, 1, BODY);
+  };
+  // front face 16 x 16, with a lit upper edge and a shaded lower one
+  for (let y = -6; y <= 9; y++) {
+    for (let x = -10; x <= 5; x++) {
+      if ((x === -10 || x === 5) && y === 9) continue; // worn corners
+      if (y === -6) p.put(x, y, '#ffffff', 1, BODY);
+      else if (y === 9) p.put(x, y, '#c4bead', 1, BODY);
+      else if (x === -10) p.put(x, y, '#f4f1e8', 1, BODY);
+      else face(x, y, '#e7e3d7', '#f7f5ee', '#d6d1c2', 3);
+    }
+  }
+  // top face (sheared to the right) and the right side (sheared upwards)
+  for (let j = 1; j <= D; j++) {
+    for (let x = -10 + j; x <= 5 + j; x++) {
+      if (j === D && x === -10 + D) continue;
+      face(x, -6 - j, j === D ? '#f3f0e8' : '#fdfcf8', '#ffffff', '#efece2', 11);
+    }
+    for (let y = -6 - j + 1; y <= 9 - j; y++) {
+      if (j === D && y === 9 - D) continue;
+      face(5 + j, y, j === D ? '#a39c88' : y === -6 - j + 1 ? '#d6d0c0' : '#bdb6a3', '#cfc9b8', '#aba48f', 17);
+    }
+  }
+  // a glint on the front face
+  for (const [gx, gy] of [
+    [-7, -3],
+    [-6, -3],
+    [-7, -2],
+    [-8, -3],
+    [-7, -4],
+  ]) {
+    p.put(gx, gy, '#ffffff', 1, BODY);
+  }
+  // loose grains
+  for (const [gx, gy] of [
+    [-15, 10],
+    [-12, 12],
+    [12, 11],
+    [-5, 12],
+  ]) {
+    p.put(gx, gy, '#ffffff', 1, BODY);
+    p.put(gx + 1, gy, '#e6e2d6', 1, BODY);
+    p.put(gx, gy + 1, '#d2ccbb', 1, BODY);
+    p.put(gx + 1, gy + 1, '#bdb6a3', 1, BODY);
+  }
+  p.shadow(4, 4, CASTS);
+  return toSprite(p.d);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Leaf: a green leaf with a pale midrib, side veins, a toothed darker rim and a short stalk, lying slightly tilted.
+// (Drawn smaller as it is eaten, see drawPreyItem.)
+// ---------------------------------------------------------------------------------------------------------------------
+const FOOD_LEAF: LeafColours = { dark: '#3f7a2c', lit: '#4f8e36', shine: '#62a444', rib: '#b3c96a', vein: '#84ba5c', edge: '#2f5a22' };
+
+function buildLeaf(): Sprite {
+  const p = newP();
+  const ang = -0.4;
+  const bx = -27 * Math.cos(ang);
+  const by = -27 * Math.sin(ang);
+  p.limb(
+    [
+      [bx - 4.5, by + 2.6],
+      [bx + 2, by - 0.6],
+    ],
+    [1.8, 1.8],
+    '#6f8a3a',
+    BODY,
+    '#b3c96a',
+  );
+  paintLeaf(p, bx, by, ang, 55, 15.5, BODY, FOOD_LEAF);
+  p.shadow(3, 4, CASTS);
+  return toSprite(p.d);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Honeydew: a glossy amber droplet with the light glowing through its far side, and a tiny one beside it.
+// ---------------------------------------------------------------------------------------------------------------------
+const AMBER = ramp(['#6a420c', '#8a5a14', '#a06e1a', '#b3801f', '#c8942c', '#d8a63a', '#e6b84c', '#f0c860', '#f8dc88']);
+const AMBER_SPEC: Spec = [
+  [0.95, '#fdf0c0', 0.85],
+  [0.98, '#ffffff'],
+];
+const glow =
+  (col: string, alpha: number) =>
+  (_mx: number, _my: number, _ox: number, _oy: number, nx: number, ny: number): Deco | undefined => {
+    const k = nx * 0.62 + ny * 0.78;
+    const rr = nx * nx + ny * ny;
+    return k > 0.42 && rr > 0.34 && rr < 0.8 ? [col, alpha] : undefined;
+  };
+
 function buildHoneydew(): Sprite {
-  const R = newR();
-  R.ell(2, 4, 7, 3, SH);
-  R.dome(0, 0, 6, 5, ['#8a5a14', '#b3801f', '#d8a63a', '#f0c860', '#fbe6a0']);
-  R.px(-2, -2, '#fff7d6');
-  R.px(-1, -2, '#fff7d6');
-  return toSprite(R);
+  const p = newP();
+  p.blob(0, 0, 12, 10, AMBER, { id: BODY, rim: 0.3, bias: -0.04, spec: AMBER_SPEC, deco: glow('#fbe6a0', 0.5) });
+  p.blob(14.5, 7.5, 3, 2.6, AMBER, { id: BODY, rim: 0.3, spec: [[0.95, '#ffffff']] });
+  p.shadow(3, 4, CASTS);
+  // the light the drop gathers falls into its own shadow
+  for (const [gx, gy, a] of [
+    [9, 10, 0.4],
+    [10, 10, 0.3],
+    [9, 11, 0.3],
+    [8, 11, 0.2],
+  ] as const) {
+    p.put(gx, gy, '#f0c860', a, SOFT);
+  }
+  return toSprite(p.d);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// A heap of honeycomb: golden hexagonal pieces with a drop of honey on top.
+// Honey: a piece of honeycomb (golden six-sided cells, some capped with pale wax) with honey running over it.
 // ---------------------------------------------------------------------------------------------------------------------
+const COMB = ramp(['#7a4a0c', '#93600e', '#a8700f', '#bd8516', '#d19a1c', '#e0ab28', '#eebb34', '#f7ca46', '#ffd95a']);
+const HONEY = ramp(['#8a5208', '#a8680a', '#c4820e', '#dc9c14', '#eeb420', '#f8c838', '#ffdc60']);
+
+/** Six-sided cell under (x, y) for cells of circumradius R: [distance from the cell centre 0..1 (1 = on the wall), column, row]. */
+function hexCell(x: number, y: number, R: number): [number, number, number] {
+  const qf = ((Math.sqrt(3) / 3) * x - y / 3) / R;
+  const rf = ((2 / 3) * y) / R;
+  let q = Math.round(qf);
+  let r = Math.round(rf);
+  const s = Math.round(-qf - rf);
+  const dq = Math.abs(q - qf);
+  const dr = Math.abs(r - rf);
+  const ds = Math.abs(s + qf + rf);
+  if (dq > dr && dq > ds) q = -r - s;
+  else if (dr > ds) r = -q - s;
+  const dx = Math.abs(x - R * Math.sqrt(3) * (q + r / 2));
+  const dy = Math.abs(y - R * 1.5 * r);
+  return [Math.max(dx, dx * 0.5 + dy * 0.866) / (R * 0.866), q, r];
+}
+
 function buildHoney(): Sprite {
-  const R = newR();
-  R.ell(2, 5, 10, 3.5, SH);
-  R.dome(0, 1, 9, 6, ['#7a4a0c', '#a8700f', '#d19a1c', '#eebb34', '#ffd95a']);
-  for (const [x, y] of [[-4, 0], [0, -2], [4, 0], [-2, 3], [2, 3]] as const) R.px(x, y, '#8a5a10');
-  R.px(-3, -3, '#fff1b0');
-  R.px(-2, -3, '#fff1b0');
-  return toSprite(R);
+  const p = newP();
+  p.blob(0, 2, 18, 12, COMB, {
+    id: BODY,
+    rim: 0.35,
+    bias: -0.02,
+    deco: (mx, my) => {
+      const [d, q, r] = hexCell(mx + 1, my - 1, 3.9);
+      if (d > 0.76) return ['#f2c860', 0.75]; // wax walls
+      const capped = hash2(q, r, 4) < 0.28;
+      if (capped) return [d > 0.5 ? '#e8cf8a' : '#f6e4ae'];
+      // an open cell: dark where the wall shades the honey inside, a glint in the lower right
+      const [dl] = hexCell(mx + 2.2, my + 0.2, 3.9);
+      if (dl > 0.76) return ['#5e3606', 0.75];
+      return d < 0.3 ? ['#ffe27a', 0.45] : ['#8a5208', 0.3];
+    },
+  });
+  // honey welling over the top and running down the side
+  p.limb(
+    [
+      [-1, -5],
+      [8, -1],
+      [11, 5.5],
+    ],
+    [5, 4, 3],
+    '#dc9c14',
+    BODY,
+    '#f8c838',
+  );
+  p.blob(-3.5, -5, 6.4, 4.8, HONEY, { id: BODY, rim: 0.3, spec: AMBER_SPEC, deco: glow('#ffdc60', 0.45) });
+  p.blob(11.5, 7, 3, 3.6, HONEY, { id: BODY, rim: 0.3, spec: [[0.95, '#fff6d0']] });
+  p.shadow(4, 5, CASTS);
+  return toSprite(p.d);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Dead red ant: a small red-brown body lying on its side with curled legs.
+// Dead ants (red and black): a small body lying on its side, head to the left, the six legs drawn up and curled, the
+// feelers limp.
 // ---------------------------------------------------------------------------------------------------------------------
-function buildRedAnt(): Sprite {
-  const R = newR();
-  R.ell(2, 3, 8, 3, SH);
-  for (const [x, k] of [[-3, -1], [0, 0], [3, 1]] as const) {
-    R.line(x, -2, x + k, -5, '#4a0c08');
-    R.line(x, 2, x - k, 5, '#4a0c08');
-  }
-  R.ell(-5, 0, 2.6, 2.2, '#8a1c10');
-  R.ell(0, 0, 3, 2.4, '#b8321c');
-  R.ell(6, 0, 3.6, 2.8, '#6e140c');
-  R.px(-1, -1, '#d8583a');
-  R.px(-6, -1, '#e8e0c8');
-  return toSprite(R);
+interface AntColours {
+  gaster: string[];
+  thorax: string[];
+  head: string[];
+  leg: string;
+  legLit: string;
+  band: string;
+  shine: string;
+  eye: string;
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// Dead black ant: a dark body lying on its side with curled legs (the same pose as the red one, black).
-// ---------------------------------------------------------------------------------------------------------------------
-function buildBlackAnt(): Sprite {
-  const R = newR();
-  R.ell(2, 3, 8, 3, SH);
-  for (const [x, k] of [[-3, -1], [0, 0], [3, 1]] as const) {
-    R.line(x, -2, x + k, -5, '#0e0a07');
-    R.line(x, 2, x - k, 5, '#0e0a07');
+const RED_ANT: AntColours = {
+  gaster: ['#300804', '#420c06', '#56100a', '#6e140c', '#861a10', '#9c2414'],
+  thorax: ['#4a0e08', '#62140a', '#7a1a0e', '#9a2614', '#b8321c', '#cc4628', '#da5c3a'],
+  head: ['#3e0c06', '#56100a', '#6e160c', '#8a1c10', '#a82a18', '#be3c22'],
+  leg: '#4a0c08',
+  legLit: '#8a2414',
+  band: '#2a0603',
+  shine: '#f0a888',
+  eye: '#1a0604',
+};
+
+const BLACK_ANT: AntColours = {
+  gaster: ['#0b0806', '#120d09', '#1a1410', '#241a12', '#2e2218', '#3a2c20'],
+  thorax: ['#0b0806', '#0e0a07', '#1a1410', '#241a12', '#30241a', '#3e3024', '#4e3d2e'],
+  head: ['#0b0806', '#120d09', '#1a1410', '#241a12', '#30241a', '#3e3024'],
+  leg: '#0e0a07',
+  legLit: '#30241a',
+  band: '#050302',
+  shine: '#9a9382',
+  eye: '#020101',
+};
+
+function buildDeadAnt(c: AntColours): Sprite {
+  const p = newP();
+  // the legs of the far side (a shade darker), then the body, then the near legs over the belly
+  const leg = (hx: number, k: number, far: boolean): void => {
+    if (far) {
+      p.stroke([[hx + 2, 2.5], [hx + k * 2.5 + 3.5, 8]], c.band, THIN);
+      return;
+    }
+    const knee: [number, number] = [hx + k * 4, 9.4];
+    p.limb([[hx, 2.5], knee], [2.2, 1.6], c.leg, THIN, c.legLit);
+    p.stroke([knee, [knee[0] - 2.5 - k, knee[1] + 1.2], [knee[0] - 3.5 - k * 2, knee[1] - 1.6]], c.leg, THIN);
+  };
+  for (const [hx, k] of [
+    [-5.5, -1],
+    [-2, 0],
+    [1.5, 1],
+  ] as const) {
+    leg(hx, k, true);
   }
-  R.ell(-5, 0, 2.6, 2.2, '#241a12');
-  R.ell(0, 0, 3, 2.4, '#1a1410');
-  R.ell(6, 0, 3.6, 2.8, '#2e2218');
-  R.px(-1, -1, '#4e3d2e');
-  R.px(-6, -1, '#9a9382');
-  return toSprite(R);
+  // limp feelers
+  p.stroke(
+    [
+      [-13.5, -1.5],
+      [-17, -5],
+      [-20.5, -2.5],
+      [-21, 0],
+    ],
+    c.leg,
+    THIN,
+  );
+  p.stroke(
+    [
+      [-14, 1],
+      [-18, 2.5],
+      [-19.5, 5.5],
+    ],
+    c.leg,
+    THIN,
+  );
+  p.blob(11, 1, 7.6, 5.6, ramp(c.gaster), {
+    id: BODY,
+    rim: 0.35,
+    spec: [[0.975, c.shine, 0.7]],
+    deco: (mx, _my, _ox, _oy, _nx, ny) => {
+      for (const b of [8, 12, 15.5]) if (Math.abs(mx - (b + 1.2 * ny * ny)) < 0.6) return [c.band, 0.7];
+      return undefined;
+    },
+  });
+  p.blob(3.6, 1.6, 2, 2.4, ramp(c.thorax), { id: BODY, rim: 0.4, bias: -0.1 }); // the waist node
+  p.blob(-2, 0, 6.2, 4.4, ramp(c.thorax), { id: BODY, rim: 0.35, spec: [[0.975, c.shine, 0.75]] });
+  p.blob(-10.8, 0.4, 4.9, 4.4, ramp(c.head), { id: BODY, rim: 0.35, spec: [[0.98, c.shine, 0.7]] });
+  p.put(-13, 0, c.eye, 1, BODY, BODY);
+  p.put(-12, 0, c.eye, 1, BODY, BODY);
+  p.put(-13, -1, c.shine, 0.8, BODY, BODY);
+  p.stroke(
+    [
+      [-15, 2],
+      [-16.5, 3.5],
+    ],
+    c.band,
+    THIN,
+  );
+  for (const [hx, k] of [
+    [-5.5, -1],
+    [-2, 0],
+    [1.5, 1],
+  ] as const) {
+    leg(hx, k, false);
+  }
+  p.shadow(3, 4, CASTS);
+  return toSprite(p.d);
 }
 
 const BUILDERS: Record<FoodKind, () => Sprite> = {
@@ -464,8 +550,8 @@ const BUILDERS: Record<FoodKind, () => Sprite> = {
   sugar: buildSugar,
   leaf: buildLeaf,
   honeydew: buildHoneydew,
-  redant: buildRedAnt,
-  blackant: buildBlackAnt,
+  redant: () => buildDeadAnt(RED_ANT),
+  blackant: () => buildDeadAnt(BLACK_ANT),
   honey: buildHoney,
 };
 
@@ -482,60 +568,190 @@ export function preySprite(kind: FoodKind): Sprite {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// Queen: about 3x the worker (44 x 26 fine px), fully black with subtle highlights, facing right.
+// Queen: about 3x the worker (100 x 54 fine px), fully black with subtle highlights, facing right. Banded gaster with a
+// sheen, waist node, thorax with the scars of the shed wings, head with eyes, three ocelli, toothed mandibles and elbowed
+// feelers, six jointed legs.
 // ---------------------------------------------------------------------------------------------------------------------
-const QUEEN = ['#0e0a07', '#1a1410', '#241a12', '#3a2c20', '#4e3d2e'];
+const QUEEN_SIZE = 129;
+const QUEEN = ramp(['#070504', '#0b0806', '#0e0a07', '#14100c', '#1a1410', '#1f1711', '#241a12', '#2c2118', '#342619', '#3a2c20']);
+const QUEEN_SPEC: Spec = [
+  [0.945, '#463628'],
+  [0.97, '#574536'],
+  [0.989, '#6a5a48'],
+];
+const QUEEN_EYE = ramp(['#040404', '#0a0b0e', '#16181e', '#262830']);
+const Q_LEG = '#120d09';
+const Q_LEG_LIT = '#342619';
+const Q_LINE = '#040302';
 
 function buildQueen(): Sprite {
-  const R = newR();
-  R.ell(2, 5, 24, 8, SH);
-  // Six jointed legs, 2 px thick at the femur.
+  const p = newP(QUEEN_SIZE);
+  // six jointed legs: thick femur, thinner tibia, a beaded tarsus with a claw
+  const legs: readonly (readonly [number, number, number, number, number, number, number, number])[] = [
+    [17, 8, 25, 18, 35, 22.5, 41, 25.5],
+    [10, 9, 11.5, 19.5, 8, 24.5, 5.5, 27],
+    [3, 8, -7, 18, -19, 23, -26, 25.5],
+  ];
   for (const s of [-1, 1]) {
-    for (const [xi, k] of [
-      [8, 1],
-      [4, 0],
-      [0, -1],
-    ] as const) {
-      const kx = xi + k * 4 + (k === 0 ? 2 : 0);
-      const L1 = '#1a1410';
-      R.line(xi, s * 4, kx, s * 10, L1, 2);
-      R.line(kx, s * 10, kx + k * 6 + 1, s * 12, L1);
-      R.line(kx + 1, s * 10, kx + k * 6 + 2, s * 12, L1);
-      R.px(kx + k * 6 + 2, s * 13, '#0e0a07');
-      R.px(kx, s * 10 - 1, '#3a2c20');
+    for (const [hx, hy, kx, ky, ax, ay, tx, ty] of legs) {
+      p.limb(
+        [
+          [hx, s * hy],
+          [kx, s * ky],
+          [ax, s * ay],
+        ],
+        [3.6, 2.8, 1.6],
+        Q_LEG,
+        THIN,
+        Q_LEG_LIT,
+      );
+      p.stroke(
+        [
+          [ax, s * ay],
+          [tx, s * ty],
+        ],
+        Q_LEG,
+        THIN,
+        1,
+        -1,
+        [Q_LEG_LIT, 2],
+      );
+      p.put(Math.round(kx), Math.round(s * ky), '#4e3d2e', 1, THIN);
     }
   }
-  // Gaster (abdomen) with segment bands.
-  R.dome(-12, 0, 10.2, 7.6, QUEEN, { jitter: 0.06, seed: 61, bias: -0.1 });
-  for (const bx of [-17, -12, -7]) {
-    for (let y = -6; y <= 6; y++) {
-      const edge = Math.abs(y) / 7;
-      R.px(bx + Math.round(edge * edge * -1.5), y, '#0a0705', 0.8);
-    }
+  // feelers: a long scape, then the elbow and the beaded whip with a slightly thicker tip
+  for (const s of [-1, 1]) {
+    p.limb(
+      [
+        [38, s * 5.5],
+        [46, s * 15.5],
+      ],
+      [2, 1.8],
+      Q_LEG,
+      THIN,
+      Q_LEG_LIT,
+    );
+    p.limb(
+      [
+        [46, s * 15.5],
+        [52, s * 17],
+        [57, s * 14.5],
+      ],
+      [1.6, 1.8, 2.2],
+      Q_LEG,
+      THIN,
+    );
+    p.stroke(
+      [
+        [47, s * 15.7],
+        [52, s * 17],
+        [57, s * 14.5],
+      ],
+      Q_LEG,
+      THIN,
+      1,
+      -1,
+      [Q_LEG_LIT, 2],
+    );
+    // mandibles: broad, toothed on the inner edge
+    p.limb(
+      [
+        [40, s * 4.4],
+        [47.5, s * 1.3],
+      ],
+      [5.2, 1.6],
+      '#120c08',
+      BODY,
+      '#3a2c20',
+    );
   }
-  R.px(-16, -5, '#5f4d3b');
-  R.px(-15, -5, '#5f4d3b');
-  R.px(-14, -6, '#4e3d2e');
-  // Petiole node.
-  R.dome(-1.5, 0, 2.4, 2.8, QUEEN, { bias: -0.1 });
-  // Thorax with a faint sheen.
-  R.dome(5.5, 0, 6.6, 5.4, QUEEN, { jitter: 0.04, seed: 62, bias: -0.1 });
-  R.px(3, -3, '#4e3d2e');
-  R.px(4, -3, '#4e3d2e');
-  R.px(2, -2, '#3a2c20');
-  // Head with dark-grey eyes, mandibles, antennae.
-  R.dome(16, 0, 5, 4.6, QUEEN, { jitter: 0.04, seed: 63, bias: -0.08 });
-  R.px(17, -3, '#6a5a48');
-  R.px(17, -2, '#3a2c20');
-  R.px(17, 2, '#3a2c20');
-  R.px(17, 3, '#4e3d2e');
-  R.line(20, -2, 24, -1, '#1a1410', 2);
-  R.line(20, 2, 24, 1, '#1a1410', 2);
-  R.line(19, -4, 23, -8, '#1a1410');
-  R.line(23, -8, 28, -7, '#1a1410');
-  R.line(19, 4, 23, 8, '#1a1410');
-  R.line(23, 8, 28, 7, '#1a1410');
-  return toSprite(R);
+  p.stroke(
+    [
+      [42, 0],
+      [48, 0],
+    ],
+    Q_LINE,
+    BODY,
+  );
+  // gaster: four overlapping plates, each with a dark seam and a pale fringe, fine hairs and a sheen
+  p.blob(-24, 0, 20.4, 15.2, QUEEN, {
+    id: BODY,
+    seed: 61,
+    jitter: 0.03,
+    rim: 0.3,
+    bias: -0.06,
+    spec: QUEEN_SPEC,
+    deco: (mx, my, _ox, _oy, _nx, ny) => {
+      for (const b of [-36.5, -28.5, -20, -11.5]) {
+        const d = mx - (b - 3 * ny * ny);
+        if (Math.abs(d) < 0.75) return [Q_LINE, 0.9];
+        if (d > 0.75 && d < 1.9) return ['#5a4836', 0.38];
+      }
+      if (hash2(Math.round(mx), Math.round(my), 9) < 0.02) return ['#6a5a48', 0.4];
+      return undefined;
+    },
+  });
+  // the waist: a stalk and its node
+  p.limb(
+    [
+      [-6, 0],
+      [1, 0],
+    ],
+    [3.4, 3.4],
+    '#0e0a07',
+    BODY,
+    '#241a12',
+  );
+  p.blob(-2.6, 0, 3.3, 4.8, QUEEN, { id: BODY, rim: 0.4, bias: -0.04, spec: [[0.975, '#574536']] });
+  // thorax: collar, the big back plate with its furrows and the scars where the wings sat, the scutellum behind
+  p.blob(22, 0, 5.6, 8.2, QUEEN, { id: BODY, rim: 0.4, bias: -0.1 });
+  p.blob(11, 0, 13.2, 10.8, QUEEN, {
+    id: BODY,
+    seed: 62,
+    jitter: 0.03,
+    rim: 0.32,
+    bias: -0.05,
+    spec: QUEEN_SPEC,
+    deco: (mx, my) => {
+      const ay = Math.abs(my);
+      for (const [sx, sy] of [
+        [10.5, 8.6],
+        [5, 8],
+      ]) {
+        const e = ((mx - sx) / 2.4) ** 2 + ((ay - sy) / 1.4) ** 2;
+        if (e < 0.3) return ['#0b0806'];
+        if (e < 1) return ['#5f4d3b'];
+      }
+      if (mx > 6 && mx < 17 && Math.abs(ay - (5 - (mx - 6) * 0.18)) < 0.55) return [Q_LINE, 0.45];
+      return undefined;
+    },
+  });
+  p.blob(1.6, 0, 4.4, 6.6, QUEEN, { id: BODY, rim: 0.45, bias: 0.02, spec: [[0.972, '#574536']] });
+  // head: eyes bulging at the sides, ocelli, a furrow down the forehead, the lighter shield above the mandibles
+  for (const s of [-1, 1]) p.blob(33.5, s * 8.1, 3.4, 2.6, QUEEN_EYE, { id: BODY, spec: [[0.97, '#6a6a70']] });
+  p.blob(32, 0, 10, 9.4, QUEEN, {
+    id: BODY,
+    seed: 63,
+    jitter: 0.03,
+    rim: 0.32,
+    bias: -0.04,
+    spec: QUEEN_SPEC,
+    deco: (mx, my, _ox, _oy, nx) => {
+      const ay = Math.abs(my);
+      if (mx > 28.5 && mx < 36 && ay < 0.55) return [Q_LINE, 0.4];
+      if (nx > 0.66 && ay < 5 - (nx - 0.66) * 8) return ['#4e3d2e', 0.3];
+      return undefined;
+    },
+  });
+  for (const [ox, oy] of [
+    [27, 0],
+    [25, -2],
+    [25, 2],
+  ]) {
+    p.put(ox, oy, '#6a5a48', 1, BODY, BODY);
+  }
+  p.shadow(4, 5, CASTS);
+  return toSprite(p.d, QUEEN_SIZE);
 }
 
 let queen: Sprite | null = null;

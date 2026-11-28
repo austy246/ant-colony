@@ -46,11 +46,11 @@ interface Variant {
 
 function allVariants(): Variant[] {
   const out: Variant[] = [];
-  for (let d = 0; d < BEETLE_DIRS; d++) for (let f = 0; f < BEETLE_FRAMES; f++) out.push({ name: `beetle d${d} f${f}`, px: beetlePixels(d, f), min: 250, max: 650 });
+  for (let d = 0; d < BEETLE_DIRS; d++) for (let f = 0; f < BEETLE_FRAMES; f++) out.push({ name: `beetle d${d} f${f}`, px: beetlePixels(d, f), min: 1000, max: 2600 });
   for (let d = 0; d < FLY_DIRS; d++) {
-    for (let p = 0; p < FLY_POSES; p++) out.push({ name: `fly d${d} pose${p}`, px: flyPixels(d, p), min: 150, max: 450 });
-    out.push({ name: `deadBeetle d${d}`, px: deadBeetlePixels(d), min: 250, max: 650 });
-    out.push({ name: `deadFly d${d}`, px: deadFlyPixels(d), min: 150, max: 450 });
+    for (let p = 0; p < FLY_POSES; p++) out.push({ name: `fly d${d} pose${p}`, px: flyPixels(d, p), min: 600, max: 1800 });
+    out.push({ name: `deadBeetle d${d}`, px: deadBeetlePixels(d), min: 1000, max: 2600 });
+    out.push({ name: `deadFly d${d}`, px: deadFlyPixels(d), min: 600, max: 1800 });
   }
   return out;
 }
@@ -92,13 +92,13 @@ describe('prey sprite pixels', () => {
     }
   });
 
-  it('no sprite paints farther than 14 art px (28 fine px) from its anchor', () => {
+  it('no sprite paints farther than 14 art px (56 fine px) from its anchor', () => {
     for (const v of allVariants()) {
       for (let y = 0; y < N; y++) {
         for (let x = 0; x < N; x++) {
           if (alphaAt(v.px, x, y) === 0) continue;
-          expect(Math.abs(x - PREY_CENTER), `${v.name} x`).toBeLessThanOrEqual(28);
-          expect(Math.abs(y - PREY_CENTER), `${v.name} y`).toBeLessThanOrEqual(28);
+          expect(Math.abs(x - PREY_CENTER), `${v.name} x`).toBeLessThanOrEqual(56);
+          expect(Math.abs(y - PREY_CENTER), `${v.name} y`).toBeLessThanOrEqual(56);
         }
       }
     }
@@ -149,8 +149,8 @@ describe('beetle', () => {
     };
     const right = extent(beetlePixels(0, 0));
     const down = extent(beetlePixels(4, 0));
-    expect(right.w).toBeGreaterThan(right.h + 6);
-    expect(down.h).toBeGreaterThan(down.w + 6);
+    expect(right.w).toBeGreaterThan(right.h + 12);
+    expect(down.h).toBeGreaterThan(down.w + 12);
   });
 
   it('left-facing variants mirror the right-facing ones (silhouette within a few pixels)', () => {
@@ -160,7 +160,7 @@ describe('beetle', () => {
         const b = beetlePixels(8 - k, f);
         let diff = 0;
         for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) if (alphaAt(a, x, y) >= 200 !== alphaAt(b, N - 1 - x, y) >= 200) diff++;
-        expect(diff, `dir ${k} vs ${8 - k} frame ${f}`).toBeLessThanOrEqual(20);
+        expect(diff, `dir ${k} vs ${8 - k} frame ${f}`).toBeLessThanOrEqual(40);
       }
     }
   });
@@ -187,8 +187,8 @@ describe('beetle', () => {
       if (a > 0 && a < 200) soft++;
       if (a === 255 && p[i * 4 + 1] > 150) bright++;
     }
-    expect(soft).toBeGreaterThan(20);
-    expect(bright).toBeGreaterThanOrEqual(2);
+    expect(soft).toBeGreaterThan(80);
+    expect(bright).toBeGreaterThanOrEqual(8);
   });
 });
 
@@ -207,8 +207,8 @@ describe('fly', () => {
       for (let i = 3; i < p.length; i += 4) if (p[i] > 0 && p[i] < 200) n++;
       return n;
     };
-    expect(translucent(flyPixels(0, 2))).toBeGreaterThan(translucent(flyPixels(0, 0)) + 30);
-    expect(translucent(flyPixels(0, 3))).toBeGreaterThan(translucent(flyPixels(0, 0)) + 12);
+    expect(translucent(flyPixels(0, 2))).toBeGreaterThan(translucent(flyPixels(0, 0)) + 120);
+    expect(translucent(flyPixels(0, 3))).toBeGreaterThan(translucent(flyPixels(0, 0)) + 48);
   });
 
   it('the fly sprite itself carries no ground shadow (the shadow is separate so it can stay on the ground)', () => {
@@ -224,7 +224,7 @@ describe('fly', () => {
     }
     expect(lowestAny).toBe(lowestSolid);
     const sh = flyShadowPixels();
-    expect(visible(sh)).toBeGreaterThan(60);
+    expect(visible(sh)).toBeGreaterThan(240);
     expect(opaque(sh)).toBe(0);
   });
 

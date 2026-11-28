@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FoodItem } from '../sim/food';
 import { World } from '../sim/world';
 import { Camera } from '../ui/camera';
+import { PREY_SIZE } from './preyAnim';
 import { Renderer } from './renderer';
 import type { CanvasLike } from './terrainRender';
 
@@ -73,8 +74,8 @@ describe('Renderer living prey', () => {
     const up = (a: Uint8ClampedArray): number => diffCount(a, empty, s, FX - 8, FY - 15, FX + 8, FY - 8);
     expect(up(grounded)).toBeLessThan(15);
     expect(up(hopping)).toBeGreaterThan(150);
-    // Ground band at the centre line: the grounded fly's dark body is there, the hopping one has only the faint shadow.
-    const body = (a: Uint8ClampedArray): number => diffCount(a, empty, s, FX, FY - 3, FX + 4, FY - 1.5, 120);
+    // Ground band just above the centre line: the grounded fly's body is there, the hopping one has left it (its faint shadow lies lower).
+    const body = (a: Uint8ClampedArray): number => diffCount(a, empty, s, FX, FY - 3, FX + 4, FY - 1.5);
     expect(body(grounded)).toBeGreaterThan(20);
     expect(body(hopping)).toBeLessThan(10);
     // The shadow itself is on the ground at the interpolated position, a soft darkening.
@@ -144,15 +145,17 @@ describe('Renderer living prey', () => {
   });
 
   it('builds the beetle sprites once through the injected factory (no canvases per frame)', () => {
+    // only the prey sprites are counted: the terrain may still be finishing its tiles during the first frames
     let calls = 0;
     const { world, r } = setup((w, h) => {
-      calls++;
+      if (w === PREY_SIZE && h === PREY_SIZE) calls++;
       return make(w, h);
     });
     put(world, { kind: 'beetle', alive: true, heading: 0.3 });
     put(world, { kind: 'fly', alive: true, heading: 0.3, x: FX + 20 });
     r.draw();
     const after = calls;
+    expect(after).toBeGreaterThan(0);
     for (let i = 0; i < 10; i++) r.draw();
     expect(calls).toBe(after);
   });

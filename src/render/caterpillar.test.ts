@@ -65,23 +65,23 @@ describe('caterpillar pixels', () => {
     expect(CATERPILLAR_DIRS).toBe(16);
     expect(CATERPILLAR_FRAMES).toBe(4);
     expect(caterpillarPixels(0, 0, false)).toHaveLength(N * N * 4);
-    expect(PREY_CENTER).toBe(21);
+    expect(PREY_CENTER).toBe(42);
   });
 
-  it('every variant is non-empty, green, about 19 art px long and stays within 14 art px of the anchor', () => {
+  it('every variant is non-empty, green, about 19 art px (76 fine px) long and stays within 14 art px of the anchor', () => {
     for (let d = 0; d < CATERPILLAR_DIRS; d++) {
       for (let f = 0; f < CATERPILLAR_FRAMES; f++) {
         for (const flee of [false, true]) {
           const p = caterpillarPixels(d, f, flee);
           const n = solid(p);
-          expect(n, `d${d} f${f} flee${flee}`).toBeGreaterThan(220);
-          expect(n, `d${d} f${f} flee${flee}`).toBeLessThan(560);
-          expect(greenish(p), `green d${d} f${f}`).toBeGreaterThan(80);
+          expect(n, `d${d} f${f} flee${flee}`).toBeGreaterThan(700);
+          expect(n, `d${d} f${f} flee${flee}`).toBeLessThan(1800);
+          expect(greenish(p), `green d${d} f${f}`).toBeGreaterThan(320);
           for (let y = 0; y < N; y++) {
             for (let x = 0; x < N; x++) {
               if (p[(y * N + x) * 4 + 3] === 0) continue;
-              expect(Math.abs(x - PREY_CENTER)).toBeLessThanOrEqual(28);
-              expect(Math.abs(y - PREY_CENTER)).toBeLessThanOrEqual(28);
+              expect(Math.abs(x - PREY_CENTER)).toBeLessThanOrEqual(56);
+              expect(Math.abs(y - PREY_CENTER)).toBeLessThanOrEqual(56);
               // the solid body never touches the border of the grid (only the soft shadow may)
               if (p[(y * N + x) * 4 + 3] >= 200) expect(x > 0 && y > 0 && x < N - 1 && y < N - 1, `d${d} f${f} ${x},${y}`).toBe(true);
             }
@@ -90,11 +90,11 @@ describe('caterpillar pixels', () => {
       }
     }
     const right = extent(caterpillarPixels(0, 0, false));
-    expect(right.w).toBeGreaterThanOrEqual(28);
-    expect(right.w).toBeLessThanOrEqual(46);
-    expect(right.h).toBeLessThanOrEqual(18);
+    expect(right.w).toBeGreaterThanOrEqual(56);
+    expect(right.w).toBeLessThanOrEqual(92);
+    expect(right.h).toBeLessThanOrEqual(36);
     const down = extent(caterpillarPixels(4, 0, false));
-    expect(down.h).toBeGreaterThan(down.w + 12);
+    expect(down.h).toBeGreaterThan(down.w + 24);
   });
 
   it('is deterministic and shared per variant, and wraps directions', () => {
@@ -130,10 +130,10 @@ describe('caterpillar pixels', () => {
     const living = caterpillarPixels(0, 0, false);
     const dead = deadCaterpillarPixels(0);
     const e = extent(dead);
-    expect(Math.max(e.w, e.h)).toBeLessThan(extent(living).w - 8);
-    expect(solid(dead)).toBeGreaterThan(160);
-    expect(solid(dead)).toBeLessThan(520);
-    expect(droplets(dead)).toBeGreaterThanOrEqual(3);
+    expect(Math.max(e.w, e.h)).toBeLessThan(extent(living).w - 16);
+    expect(solid(dead)).toBeGreaterThan(640);
+    expect(solid(dead)).toBeLessThan(2080);
+    expect(droplets(dead)).toBeGreaterThanOrEqual(12);
     expect(droplets(living)).toBe(0);
     // dull: far fewer bright green pixels than the living one
     expect(greenish(dead)).toBeLessThan(greenish(living) * 0.5);
@@ -145,13 +145,13 @@ describe('caterpillar pixels', () => {
   });
 });
 
-const W = 80;
+const W = 96;
 function shot(f: Partial<FoodItem> & { fleeT?: number }, spr: PreySprites, frame = 0, time = 0): Uint8ClampedArray {
   const cv = createCanvas(W, W);
   const c = cv.getContext('2d') as unknown as CanvasRenderingContext2D;
   c.imageSmoothingEnabled = false;
-  c.scale(2, 2); // one fine pixel = one canvas pixel
-  const item = { id: 1, kind: 'caterpillar', x: 20, y: 20, piecesLeft: 12, ...f } as FoodItem;
+  c.scale(4, 4); // one fine pixel = one canvas pixel
+  const item = { id: 1, kind: 'caterpillar', x: 12, y: 12, piecesLeft: 12, ...f } as FoodItem;
   drawPreyItem(c, spr, item, frame, time);
   return cv.getContext('2d').getImageData(0, 0, W, W).data as unknown as Uint8ClampedArray;
 }
@@ -166,7 +166,7 @@ describe('PreySprites + drawPreyItem with the caterpillar', () => {
     const spr = new PreySprites(make);
     const alive = { alive: true, heading: 0 };
     const a = shot(alive, spr, 0);
-    expect(painted(a)).toBeGreaterThan(300);
+    expect(painted(a)).toBeGreaterThan(1200);
     expect(hash(shot({ ...alive, heading: 1.2 }, spr, 0))).not.toBe(hash(a));
     expect(hash(shot(alive, spr, 2))).not.toBe(hash(a));
     expect(hash(shot({ ...alive, fleeT: 1.5 }, spr, 0))).not.toBe(hash(a));
@@ -182,8 +182,8 @@ describe('PreySprites + drawPreyItem with the caterpillar', () => {
     const plain = shot({ kind: 'carrion' }, spr);
     expect(hash(dead)).not.toBe(hash(living));
     expect(hash(dead)).not.toBe(hash(plain));
-    expect(painted(dead)).toBeGreaterThan(150);
-    expect(droplets(dead)).toBeGreaterThanOrEqual(3);
+    expect(painted(dead)).toBeGreaterThan(600);
+    expect(droplets(dead)).toBeGreaterThanOrEqual(12);
   });
 
   it('builds the 16 x 4 x 2 living sprites lazily, once', () => {

@@ -3,11 +3,13 @@
  * a solid plate that is centred above its chamber when there is room; a plate that would sit on another plate, on a tunnel
  * or outside the picture moves (up, aside, below, then a scan of the whole picture), always the same way for the same layout.
  * Placement looks at the chambers as they are drawn now (a plate follows the top of its chamber while it grows).
+ * Everything is in layout units; underground.ts paints the plates NEST_FINE times finer.
  */
+import { NEST_FINE, textWidth } from './nestArt';
 import { insideChamber, type Chamber, type Tunnel } from './nestLayout';
 
-/** Width of a text in the 3 x 5 bitmap font (4 px per character, 1 px gap). */
-const textW = (s: string): number => Math.max(0, s.length * 4 - 1);
+/** Width of a text of the bitmap font in layout units (the font is drawn in scene pixels, NEST_FINE per unit): 4 per character less 1. */
+const textW = (s: string): number => textWidth(s) / NEST_FINE;
 
 export interface Plate {
   id: string;
@@ -27,6 +29,7 @@ export function chamberLabel(c: Pick<Chamber, 'kind' | 'index'>, several: boolea
   return garden && c.kind === 'pantry' ? `${base} Houby` : base;
 }
 
+/** Height of a plate in layout units: room for the 10 px glyphs, the accents above them and a margin, at NEST_FINE px per unit. */
 export const PLATE_H = 9;
 
 const overlap = (a: { x: number; y: number; w: number; h: number }, b: { x: number; y: number; w: number; h: number }, pad: number): boolean =>

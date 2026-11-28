@@ -2,8 +2,10 @@
 /**
  * Reproducible screenshots of the underground view in node (no browser):
  *   ANT_SHOTS=docs/design npx vitest run src/render/undergroundShots.test.ts
- * writes screenshot-underground.png (mid game, 1280 x 800 = zoom 4) plus underground-day1.png, underground-late.png,
- * underground-six-queens.png (6 queens, 1 larva, 101 ants) and underground-seeds.png (three colonies side by side).
+ * writes screenshot-underground.png (mid game, 1280 x 800 = 4 device pixels per layout unit, 2 per scene pixel) plus
+ * underground-day1.png, underground-late.png, underground-six-queens.png (6 queens, 1 larva, 101 ants), underground-seeds.png
+ * (three colonies side by side), underground-garden.png (mushroom gardens in the pantries), underground-digging.png (a new
+ * queen chamber being dug) and underground-grown.png (a normal-mode nest that grew beyond the base picture).
  * The world is seeded and nothing is random, so the output is the same on every run.
  */
 import { createCanvas } from '@napi-rs/canvas';
@@ -45,12 +47,13 @@ function lived(w: World, seconds: number, hatch: number, unload: number): World 
   return w;
 }
 
-function shotCanvas(world: World): HTMLCanvasElement {
+function shotCanvas(world: World, then?: (view: UndergroundView) => void): HTMLCanvasElement {
   const canvas = createCanvas(1, 1);
   Object.assign(canvas, { clientWidth: 1280, clientHeight: 800 });
   const view = new UndergroundView(canvas as unknown as HTMLCanvasElement, world, make);
   view.draw(0);
   for (let i = 0; i < 40; i++) view.draw(0.05);
+  then?.(view);
   return canvas;
 }
 const shot = (world: World): Buffer => shotCanvas(world).toBuffer('image/png');
@@ -70,6 +73,25 @@ describe.skipIf(!dir)('underground screenshots', () => {
     writeFileSync(`${dir}/screenshot-underground.png`, mid);
     writeFileSync(`${dir}/underground-late.png`, late);
     writeFileSync(`${dir}/underground-six-queens.png`, six);
+    // mushroom gardens on the floors of the first two pantries
+    const gardener = lived(colony(5, 40, 60, 3), 22, 3, 2);
+    gardener.gardens = 2;
+    writeFileSync(`${dir}/underground-garden.png`, shot(gardener));
+    // a second queen arrives while the view is open: her chamber is being dug (half way)
+    const digger = lived(colony(5, 12, 20, 1), 20, 2, 1);
+    const digging = shotCanvas(digger, (view) => {
+      digger.totalDelivered = 100;
+      for (let i = 0; i < 31; i++) view.draw(0.05);
+    });
+    writeFileSync(`${dir}/underground-digging.png`, digging.toBuffer('image/png'));
+    // normal mode: the nest grew beyond the base picture (12 pantries, 6 larvae chambers)
+    const grown = World.create(5, 'normal');
+    for (let i = 0; i < 60; i++) grown.spawnAnt();
+    grown.stock = 290;
+    grown.peakStock = 300;
+    grown.peakLarvae = 60;
+    grown.totalDelivered = 700;
+    writeFileSync(`${dir}/underground-grown.png`, shot(lived(grown, 10, 4, 3)));
     // three colonies side by side (mid game): each 1280 x 800 scaled to a third of the width
     const side = createCanvas(1920, 400);
     const c = side.getContext('2d');

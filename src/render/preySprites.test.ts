@@ -87,7 +87,7 @@ describe('drawPreyItem', () => {
     const carrion = shot({ kind: 'carrion' }, spr);
     const staticBeetle = shot({ kind: 'beetle' }, spr);
     expect(new Set([hash(live), hash(dead), hash(carrion), hash(staticBeetle)]).size).toBe(4);
-    for (const p of [live, dead, carrion, staticBeetle]) expect(count(p)).toBeGreaterThan(60); // 1 canvas px = 1 art px = 2x2 fine px
+    for (const p of [live, dead, carrion, staticBeetle]) expect(count(p)).toBeGreaterThan(60); // 1 canvas px = 1 art px = 4x4 fine px
   });
 
   it('living fly, fly corpse and carrion differ', () => {
@@ -127,16 +127,16 @@ describe('drawPreyItem', () => {
     expect(alphaAt(mid, 30, 42)).toBe(0);
   });
 
-  it('draws at half-art-pixel positions: sub-fine x offsets do not change the picture', () => {
+  it('draws at quarter-art-pixel positions: sub-fine x offsets do not change the picture', () => {
     const spr = new PreySprites((w, h) => createCanvas(w, h) as unknown as CanvasLike);
-    const a = shot({ kind: 'beetle', alive: true, heading: 0, x: 40.1, y: 40.1 }, spr);
-    const b = shot({ kind: 'beetle', alive: true, heading: 0, x: 40.2, y: 40.2 }, spr);
+    const a = shot({ kind: 'beetle', alive: true, heading: 0, x: 40.05, y: 40.05 }, spr);
+    const b = shot({ kind: 'beetle', alive: true, heading: 0, x: 40.1, y: 40.1 }, spr);
     expect(hash(a)).toBe(hash(b));
     const c = shot({ kind: 'beetle', alive: true, heading: 0, x: 40.5, y: 40.5 }, spr);
     expect(hash(c)).not.toBe(hash(a));
   });
 
   it('fits the sprite canvas size', () => {
-    expect(PREY_SIZE).toBeLessThanOrEqual(57);
+    expect(PREY_SIZE).toBeLessThanOrEqual(113);
   });
 });
